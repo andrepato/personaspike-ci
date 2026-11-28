@@ -69,7 +69,7 @@ enum LoRARegistry {
 /// a strength — the only two controls in the design. Read by the
 /// Orchestrator's image stage; applies ONLY to Realistic Vision
 /// generations (an SD1.5 LoRA cannot load into the SDXL model).
-final class LoRASelection: ObservableObject {
+final class LoRASelection: ObservableObject, @unchecked Sendable {
     static let shared = LoRASelection()
     @Published var selectedID: String? {
         didSet { UserDefaults.standard.set(selectedID, forKey: "lora.selectedID") }
@@ -154,7 +154,7 @@ final class TrainerModel: ObservableObject, @unchecked Sendable {
         guard !isTraining else { return }
         let trigger = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trigger.isEmpty, !imageURLs.isEmpty else { return }
-        let runID = Self.slug(trigger) + "-" + Int(Date().timeIntervalSince1970)
+        let runID = Self.slug(trigger) + "-\(Int(Date().timeIntervalSince1970))"
         let runDir = AppFiles.trainRunDir(runID)
         let sourceDir = runDir.appendingPathComponent("source", isDirectory: true)
         try? FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
