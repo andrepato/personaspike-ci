@@ -203,7 +203,9 @@ final class LlamaEngine: @unchecked Sendable {
     /// text model — the run log itself then decides whether LLM-stage
     /// state could have carried into the image stage (§2.5).
     private static let loadCountLock = NSLock()
-    private static var loadCount = 0
+    // Access is serialised by loadCountLock (Swift 6 checker cannot
+    // see the lock, hence nonisolated(unsafe)).
+    private nonisolated(unsafe) static var loadCount = 0
     static var loadsSinceLaunch: Int { loadCountLock.withLock { loadCount } }
 
     /// Build 11: the CLlama target's ggml build fingerprint — the
