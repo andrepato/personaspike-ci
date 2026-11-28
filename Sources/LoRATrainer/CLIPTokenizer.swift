@@ -27,9 +27,9 @@ final class CLIPTokenizer {
         // the rest map to 256+n in ascending order.
         var byteValues: [UInt8] = []
         var unicodeValues: [String] = []
-        for b in 33 ... 126 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(b))) }
-        for b in 161 ... 172 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(b))) }
-        for b in 174 ... 255 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(b))) }
+        for b in 33 ... 126 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(UInt32(b))!)) }
+        for b in 161 ... 172 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(UInt32(b))!)) }
+        for b in 174 ... 255 { byteValues.append(UInt8(b)); unicodeValues.append(String(UnicodeScalar(UInt32(b))!)) }
         var n = 0
         for b in 0 ... 255 where !byteValues.contains(UInt8(b)) {
             byteValues.append(UInt8(b))

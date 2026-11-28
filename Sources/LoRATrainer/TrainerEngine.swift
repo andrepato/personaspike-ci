@@ -4,7 +4,6 @@ import Foundation
 import ImageIO
 import MLX
 import MLXNN
-import MLXOptimizers
 import MLXRandom
 
 // Build 9 — the training engine. Pipeline:
@@ -24,6 +23,90 @@ import MLXRandom
 //      sd.cpp LoRA loader consumes (lora_unet_*.lora_down/up.weight
 //      + per-tensor alpha), verified on the host against the
 //      engine's own name conversion.
+
+/// Trainer-owned AdamW.
+///
+/// Why not MLXOptimizers.AdamW: in mlx-swift 0.32.3 the optimizer's
+/// state lives in `OptimizerBase.stateStorage`, which is internal to
+/// the MLXOptimizers module. The only public accessor is
+/// `innerState()` — a flat, unkeyed [MLXArray] meant for eval — and
+/// there is no public API to read state back per parameter or to
+/// restore it into a fresh optimizer. The checkpoint/resume contract
+/// here needs both, so the trainer carries its own AdamW state keyed
+/// by flattened parameter path.
+///
+/// The math is MLXOptimizers.Adam's, in the exact configuration the
+/// engine used (weightDecay 0, biasCorrection false):
+///   m = b1*m + (1-b1)*g;  v = b2*v + (1-b2)*g^2
+///   p -= lr * m / (sqrt(v) + eps)
+/// (With biasCorrection off, Adam's per-parameter step counter does
+/// not enter the update; it is still tracked for checkpoint fidelity.)
+///
+/// Checkpoint layout (ours, self-consistent save/load):
+///   "opt/<param path>.m" and "opt/<param path>.v" per trainable
+///   parameter, next to the LoRA tensors themselves.
+final class TrainerAdamW {
+    let learningRate: Float
+    let betas: (Float, Float)
+    let eps: Float
+    private(set) var step = 0
+    private var m: [String: MLXArray] = [:]
+    private var v: [String: MLXArray] = [:]
+
+    init(learningRate: Float, betas: (Float, Float) = (0.9, 0.999), eps: Float = 1e-8) {
+        self.learningRate = learningRate
+        self.betas = betas
+        self.eps = eps
+    }
+
+    /// One AdamW step over the model's trainable parameters — the
+    /// same call shape as MLXOptimizers' `Optimizer.update`.
+    func update(model: SDUNet, gradients: ModuleParameters) {
+        step += 1
+        let grads = Dictionary(uniqueKeysWithValues: gradients.flattened())
+        var updates: [String: MLXArray] = [:]
+        for (key, param) in model.trainableParameters().flattened() {
+            guard let g = grads[key] else { continue }
+            let mNew = betas.0 * (m[key] ?? MLXArray.zeros(like: param)) + (1 - betas.0) * g
+            let vNew = betas.1 * (v[key] ?? MLXArray.zeros(like: param)) + (1 - betas.1) * (g * g)
+            m[key] = mNew
+            v[key] = vNew
+            updates[key] = param - learningRate * mNew / (sqrt(vNew) + eps)
+        }
+        // The non-verifying update is the same one OptimizerBase uses.
+        model.update(parameters: ModuleParameters.unflattened(updates))
+    }
+
+    /// All state arrays, for eval.
+    func stateArrays() -> [MLXArray] {
+        Array(m.values) + Array(v.values)
+    }
+
+    /// Keyed state for the checkpoint file: "<param path>.m" / ".v".
+    func flattenedState() -> [(String, MLXArray)] {
+        var out: [(String, MLXArray)] = []
+        for (k, arr) in m { out.append((k + ".m", arr)) }
+        for (k, arr) in v { out.append((k + ".v", arr)) }
+        return out
+    }
+
+    /// Restore state saved by `flattenedState()` (keys without the
+    /// checkpoint file's "opt/" prefix).
+    func restore(state: [String: MLXArray], step: Int) {
+        var mm: [String: MLXArray] = [:]
+        var vv: [String: MLXArray] = [:]
+        for (k, arr) in state {
+            if k.hasSuffix(".m") {
+                mm[String(k.dropLast(2))] = arr
+            } else if k.hasSuffix(".v") {
+                vv[String(k.dropLast(2))] = arr
+            }
+        }
+        m = mm
+        v = vv
+        self.step = step
+    }
+}
 
 public final class LoRATrainingEngine: @unchecked Sendable {
     public var onLog: (@Sendable (String) -> Void)?
@@ -155,9 +238,8 @@ public final class LoRATrainingEngine: @unchecked Sendable {
         }
         eval(unet.parameters())
 
-        let optimizer = AdamW(learningRate: request.config.learningRate,
-                              betas: (0.9, 0.999), eps: 1e-8, weightDecay: 0.0,
-                              biasCorrection: false)
+        let optimizer = TrainerAdamW(learningRate: request.config.learningRate,
+                                     betas: (0.9, 0.999), eps: 1e-8)
 
         // --- resume
         var startStep = 0
@@ -176,8 +258,8 @@ public final class LoRATrainingEngine: @unchecked Sendable {
                 }
                 try unet.update(parameters: ModuleParameters.unflattened(loraPart),
                                 verify: [.noUnusedKeys, .shapeMismatch])
-                optimizer.update(parameters: ModuleParameters.unflattened(optPart))
                 startStep = Int(metadata["step"] ?? "") ?? 0
+                optimizer.restore(state: optPart, step: startStep)
                 eval(unet.parameters())
                 log("TRAIN RESUME from \(ckptPath) step=\(startStep)")
             } catch {
@@ -217,7 +299,7 @@ public final class LoRATrainingEngine: @unchecked Sendable {
             let tArr = MLXArray([Int32(t)])
             let (lossArr, grads) = valueAndGradFn(unet, [latent, tArr, noise, sqrtA, sqrtB])
             optimizer.update(model: unet, gradients: grads)
-            eval(unet.parameters(), optimizer.state())
+            eval(unet.parameters(), optimizer.stateArrays())
             lastLoss = lossArr[0].item(Float.self)
             let peak = Int64(Memory.peakMemory)
             onStep?(step, total, lastLoss, peak)
@@ -242,11 +324,11 @@ public final class LoRATrainingEngine: @unchecked Sendable {
         return .completed(finalLoss: lastLoss, steps: step, exportPath: exportPath)
     }
 
-    private func saveCheckpoint(unet: SDUNet, optimizer: AdamW, step: Int,
+    private func saveCheckpoint(unet: SDUNet, optimizer: TrainerAdamW, step: Int,
                                 request: TrainRequest, sites: [LoRASite]) {
         var arrays: [String: MLXArray] = [:]
         for (k, v) in unet.trainableParameters().flattened() { arrays[k] = v }
-        for (k, v) in optimizer.state().flattened() { arrays["opt/" + k] = v }
+        for (k, v) in optimizer.flattenedState() { arrays["opt/" + k] = v }
         let path = (request.runDir as NSString)
             .appendingPathComponent("ckpt-step\(step).safetensors")
         do {

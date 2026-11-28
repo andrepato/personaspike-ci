@@ -96,7 +96,7 @@ final class LoRAConv2d: Module {
         self.rank = rank
         self.stride = stride
         self.padding = padding
-        _base.wrappedValue = Conv2d(input, output, kernelSize: kernel, stride: stride, padding: padding, bias: true)
+        _base.wrappedValue = Conv2d(inputChannels: input, outputChannels: output, kernelSize: .init(kernel), stride: .init(stride), padding: .init(padding), bias: true)
         _loraA.wrappedValue = MLXArray.zeros([rank, kernel, kernel, input], dtype: .float32)
         _loraB.wrappedValue = MLXArray.zeros([output, 1, 1, rank], dtype: .float32)
     }
@@ -104,7 +104,7 @@ final class LoRAConv2d: Module {
         var y = base(x)
         let a = loraA.asType(x.dtype)
         let b = loraB.asType(x.dtype)
-        let d = MLX.conv2d(x, a, stride: stride, padding: padding)
+        let d = MLX.conv2d(x, a, stride: .init(stride), padding: .init(padding))
         y = y + MLX.conv2d(d, b)
         return y
     }
@@ -220,7 +220,7 @@ final class SpatialTransformer: Module {
 final class TimeEmbed: Module {
     @ModuleInfo(key: "0") var l0: Linear
     @ModuleInfo(key: "2") var l2: Linear
-    init() {
+    override init() {
         _l0.wrappedValue = Linear(320, 1280, bias: true)
         _l2.wrappedValue = Linear(1280, 1280, bias: true)
     }
@@ -254,14 +254,14 @@ final class SDUNet: Module {
 
     init(rank: Int) {
         _timeEmbed.wrappedValue = TimeEmbed()
-        _inConv.wrappedValue = Conv2d(4, 320, kernelSize: 3, padding: 1, bias: true)
+        _inConv.wrappedValue = Conv2d(inputChannels: 4, outputChannels: 320, kernelSize: 3, padding: 1, bias: true)
         let inResDims = [(320, 320), (320, 320), (320, 640), (640, 640),
                          (640, 1280), (1280, 1280), (1280, 1280), (1280, 1280)]
         _inRes.wrappedValue = inResDims.map { ResBlock(input: $0.0, output: $0.1, rank: rank) }
         let inAttnCh = [320, 320, 640, 640, 1280, 1280]
         _inAttn.wrappedValue = inAttnCh.map { SpatialTransformer(channels: $0, rank: rank) }
         _inDown.wrappedValue = [320, 640, 1280].map {
-            Conv2d($0, $0, kernelSize: 3, stride: 2, padding: 1, bias: true)
+            Conv2d(inputChannels: $0, outputChannels: $0, kernelSize: 3, stride: 2, padding: 1, bias: true)
         }
         _inSkip.wrappedValue = [
             LoRAConv2d(input: 320, output: 640, kernel: 1, rank: rank),
@@ -277,13 +277,13 @@ final class SDUNet: Module {
         let outAttnCh = [1280, 1280, 1280, 640, 640, 640, 320, 320, 320]
         _outAttn.wrappedValue = outAttnCh.map { SpatialTransformer(channels: $0, rank: rank) }
         _outUp.wrappedValue = [1280, 1280, 640].map {
-            Conv2d($0, $0, kernelSize: 3, padding: 1, bias: true)
+            Conv2d(inputChannels: $0, outputChannels: $0, kernelSize: 3, padding: 1, bias: true)
         }
         _outSkip.wrappedValue = outResDims.map {
             LoRAConv2d(input: $0.0, output: $0.1, kernel: 1, rank: rank)
         }
         _outNorm.wrappedValue = NormP(channels: 320)
-        _outConv.wrappedValue = Conv2d(320, 4, kernelSize: 3, padding: 1, bias: true)
+        _outConv.wrappedValue = Conv2d(inputChannels: 320, outputChannels: 4, kernelSize: 3, padding: 1, bias: true)
     }
 
     /// skip index for in_res idx (blocks 4 and 7 = in_res 2 and 4)
@@ -352,9 +352,9 @@ final class VAEResBlock: Module {
     @ModuleInfo(key: "conv2") var conv2: Conv2d
     init(input: Int, output: Int) {
         _norm1.wrappedValue = NormP(channels: input)
-        _conv1.wrappedValue = Conv2d(input, output, kernelSize: 3, padding: 1, bias: true)
+        _conv1.wrappedValue = Conv2d(inputChannels: input, outputChannels: output, kernelSize: 3, padding: 1, bias: true)
         _norm2.wrappedValue = NormP(channels: output)
-        _conv2.wrappedValue = Conv2d(output, output, kernelSize: 3, padding: 1, bias: true)
+        _conv2.wrappedValue = Conv2d(inputChannels: output, outputChannels: output, kernelSize: 3, padding: 1, bias: true)
     }
     func callAsFunction(_ x: MLXArray, shortcut: Conv2d?) -> MLXArray {
         var h = groupNorm32(x, norm1.weight, norm1.bias)
@@ -384,28 +384,28 @@ final class VAEEncoder: Module {
     @ModuleInfo(key: "conv_out") var convOut: Conv2d
     @ModuleInfo(key: "quant_conv") var quantConv: Conv2d
 
-    init() {
-        _convIn.wrappedValue = Conv2d(3, 128, kernelSize: 3, padding: 1, bias: true)
+    override init() {
+        _convIn.wrappedValue = Conv2d(inputChannels: 3, outputChannels: 128, kernelSize: 3, padding: 1, bias: true)
         let dims = [(128, 128), (128, 128), (128, 256), (256, 256),
                     (256, 512), (512, 512), (512, 512), (512, 512)]
         _res.wrappedValue = dims.map { VAEResBlock(input: $0.0, output: $0.1) }
         _down.wrappedValue = [128, 256, 512].map {
-            Conv2d($0, $0, kernelSize: 3, stride: 2, padding: 0, bias: true)
+            Conv2d(inputChannels: $0, outputChannels: $0, kernelSize: 3, stride: 2, padding: 0, bias: true)
         }
         _shortcut.wrappedValue = [
-            Conv2d(128, 256, kernelSize: 1, bias: true),
-            Conv2d(256, 512, kernelSize: 1, bias: true),
+            Conv2d(inputChannels: 128, outputChannels: 256, kernelSize: 1, bias: true),
+            Conv2d(inputChannels: 256, outputChannels: 512, kernelSize: 1, bias: true),
         ]
         _midRes1.wrappedValue = VAEResBlock(input: 512, output: 512)
         _midNorm.wrappedValue = NormP(channels: 512)
-        _midQ.wrappedValue = Conv2d(512, 512, kernelSize: 1, bias: true)
-        _midK.wrappedValue = Conv2d(512, 512, kernelSize: 1, bias: true)
-        _midV.wrappedValue = Conv2d(512, 512, kernelSize: 1, bias: true)
-        _midProj.wrappedValue = Conv2d(512, 512, kernelSize: 1, bias: true)
+        _midQ.wrappedValue = Conv2d(inputChannels: 512, outputChannels: 512, kernelSize: 1, bias: true)
+        _midK.wrappedValue = Conv2d(inputChannels: 512, outputChannels: 512, kernelSize: 1, bias: true)
+        _midV.wrappedValue = Conv2d(inputChannels: 512, outputChannels: 512, kernelSize: 1, bias: true)
+        _midProj.wrappedValue = Conv2d(inputChannels: 512, outputChannels: 512, kernelSize: 1, bias: true)
         _midRes2.wrappedValue = VAEResBlock(input: 512, output: 512)
         _normOut.wrappedValue = NormP(channels: 512)
-        _convOut.wrappedValue = Conv2d(512, 8, kernelSize: 3, padding: 1, bias: true)
-        _quantConv.wrappedValue = Conv2d(8, 8, kernelSize: 1, bias: true)
+        _convOut.wrappedValue = Conv2d(inputChannels: 512, outputChannels: 8, kernelSize: 3, padding: 1, bias: true)
+        _quantConv.wrappedValue = Conv2d(inputChannels: 8, outputChannels: 8, kernelSize: 1, bias: true)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -460,7 +460,7 @@ final class CLIPLayer: Module {
     @ModuleInfo(key: "ln2") var ln2: NormP
     @ModuleInfo(key: "fc1") var fc1: Linear
     @ModuleInfo(key: "fc2") var fc2: Linear
-    init() {
+    override init() {
         _ln1.wrappedValue = NormP(channels: 768)
         _q.wrappedValue = Linear(768, 768, bias: true)
         _k.wrappedValue = Linear(768, 768, bias: true)
@@ -492,7 +492,7 @@ final class CLIPTextEncoder: Module {
     @ParameterInfo(key: "position_embedding.weight") var positionEmbedding: MLXArray
     @ModuleInfo(key: "layers") var layers: [CLIPLayer]
     @ModuleInfo(key: "final_ln") var finalLn: NormP
-    init() {
+    override init() {
         _tokenEmbedding.wrappedValue = MLXArray.zeros([49408, 768])
         _positionEmbedding.wrappedValue = MLXArray.zeros([77, 768])
         _layers.wrappedValue = (0 ..< 12).map { _ in CLIPLayer() }
