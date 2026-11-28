@@ -225,7 +225,9 @@ final class TimeEmbed: Module {
         _l2.wrappedValue = Linear(1280, 1280, bias: true)
     }
     func callAsFunction(_ t: MLXArray) -> MLXArray {
-        l2(silu(l0(timestepEmbedding(t))))
+        // timestepEmbedding is computed fp32; the linears hold the
+        // checkpoint's dtype (fp16) — cast at the boundary.
+        l2(silu(l0(timestepEmbedding(t).asType(l0.weight.dtype))))
     }
 }
 
