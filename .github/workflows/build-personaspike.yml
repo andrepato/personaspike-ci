@@ -86,7 +86,7 @@ jobs:
           echo "Bundle ID: $BUNDLE_ID"
           test "$BUNDLE_ID" = "com.andrepato.personaspike"
           strings -a PersonaSpike.app/PersonaSpike > /tmp/personaspike-strings.txt
-          grep -q "sdw_generate" /tmp/personaspike-strings.txt \
+          grep -q "SDW CONFIG backend=" /tmp/personaspike-strings.txt \
             || { echo "ERROR: sd engine symbols missing"; exit 1; }
           grep -q "LoRATrainingEngine" /tmp/personaspike-strings.txt \
             || { echo "ERROR: trainer symbols missing — MLX trainer not linked (PERSONASPIKE_WITH_MLX?)"; exit 1; }
