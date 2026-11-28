@@ -90,7 +90,7 @@ jobs:
             || { echo "ERROR: sd engine symbols missing"; exit 1; }
           grep -q "LoRATrainingEngine" /tmp/personaspike-strings.txt \
             || { echo "ERROR: trainer symbols missing — MLX trainer not linked (PERSONASPIKE_WITH_MLX?)"; exit 1; }
-          grep -q "lora_unet_" /tmp/personaspike-strings.txt \
+          grep -q ".lora_down.weight" /tmp/personaspike-strings.txt \
             || { echo "ERROR: kohya export strings missing — trainer incomplete"; exit 1; }
           du -sh PersonaSpike.app
 
