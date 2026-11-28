@@ -432,7 +432,14 @@ namespace sd::dgl::models {
     }
 
     bool ModelRuntime::flash_attention_for() {
-        return params.flash_attn_mode == OperatorMode::Auto ? supports_operation(BackendProbeOperation::FlashAttention) : params.flash_attn_mode == OperatorMode::On;
+        // DIAG (Build 11, Codex 5): the resolved mode, per module, on device.
+        const bool resolved = params.flash_attn_mode == OperatorMode::Auto ? supports_operation(BackendProbeOperation::FlashAttention) : params.flash_attn_mode == OperatorMode::On;
+        LOG_INFO("ENC FA module=%s component=%s mode=%s resolved=%s",
+                 sd_backend_module_name(module), model_component_name(component),
+                 params.flash_attn_mode == OperatorMode::Auto ? "auto" : params.flash_attn_mode == OperatorMode::On ? "on"
+                                                                                                                    : "off",
+                 resolved ? "on" : "off");
+        return resolved;
     }
 
     bool ModelRuntime::conv_direct_for(bool conv3d) {
@@ -445,8 +452,16 @@ namespace sd::dgl::models {
         bool any_enabled   = false;
         for (auto backend : devices) {
             const bool supported = model_.backend_probes_->supports(operation, backend, model_.n_threads);
-            enabled              = enabled && supported;
-            any_enabled          = any_enabled || supported;
+            // DIAG (Build 11, Codex 5): per-backend probe verdict.
+            LOG_INFO("ENC probe module=%s op=%d backend=%s supported=%d",
+                     sd_backend_module_name(module), static_cast<int>(operation),
+                     backend ? ggml_backend_name(backend) : "null", supported ? 1 : 0);
+            enabled     = enabled && supported;
+            any_enabled = any_enabled || supported;
+        }
+        if (devices.empty()) {
+            LOG_INFO("ENC probe module=%s op=%d NO runtime backends -> disabled",
+                     sd_backend_module_name(module), static_cast<int>(operation));
         }
         if (any_enabled && !enabled) {
             static constexpr const char* names[] = {"flash attention", "conv2d direct", "conv3d direct"};
@@ -481,6 +496,14 @@ namespace sd::dgl::models {
         }
         const auto bytes = model_.model_weights->registered_params_size(registered_components_);
         LOG_INFO("%s weights: %.2f MiB", model_component_name(component), bytes / (1024.0 * 1024.0));
+        // DIAG (Build 11, Codex 5): the backends this module actually resolved.
+        {
+            ggml_backend_t rb = backend_for();
+            ggml_backend_t pb = params_backend_for();
+            LOG_INFO("ENC runtime ready component=%s module=%s runtime_backend=%s params_backend=%s",
+                     model_component_name(component), sd_backend_module_name(module),
+                     rb ? ggml_backend_name(rb) : "null", pb ? ggml_backend_name(pb) : "null");
+        }
         catalog_revision_ = model_.model_weights->loader().revision();
         ready_            = true;
         return true;

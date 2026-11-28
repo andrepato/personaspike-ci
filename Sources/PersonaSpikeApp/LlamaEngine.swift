@@ -199,6 +199,17 @@ final class LlamaEngine: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var activeSink: TokenSink?
 
+    /// Build 11 (Claude C9): how many times THIS process loaded the
+    /// text model — the run log itself then decides whether LLM-stage
+    /// state could have carried into the image stage (§2.5).
+    private static let loadCountLock = NSLock()
+    private static var loadCount = 0
+    static var loadsSinceLaunch: Int { loadCountLock.withLock { loadCount } }
+
+    /// Build 11: the CLlama target's ggml build fingerprint — the
+    /// other half of the dual-ggml collision evidence.
+    static func ggmlDiag() -> String { String(cString: llama_wrapper_ggml_diag()) }
+
     var isLoaded: Bool { handleLock.withLock { handle != nil } }
 
     var usesMetal: Bool {
@@ -239,6 +250,9 @@ final class LlamaEngine: @unchecked Sendable {
             llama_wrapper_set_load_progress(nil, nil)
             llama_wrapper_set_stage_callback(nil, nil)
             handleLock.withLock { handle = loaded }
+            if loaded != nil {
+                Self.loadCountLock.withLock { Self.loadCount += 1 }
+            }
             return loaded != nil
         }
     }

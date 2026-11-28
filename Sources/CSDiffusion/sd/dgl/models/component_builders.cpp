@@ -189,6 +189,12 @@ namespace sd::dgl::models::component_builders {
         }
         if (model)
             model->set_scale_overrides(sd_ctx_params->linear_scale, sd_ctx_params->attn_scale);
+        // DIAG (Build 11): the backend the VAE runner resolved.
+        {
+            ggml_backend_t vb = ctx.backends.runtime_backend(SDBackendModule::VAE);
+            LOG_INFO("ENC vae build runtime_backend=%s model_built=%d",
+                     vb ? ggml_backend_name(vb) : "null", model ? 1 : 0);
+        }
         return model;
     } catch (const std::exception& error) {
         LOG_ERROR("failed to build VAE runner: %s", error.what());

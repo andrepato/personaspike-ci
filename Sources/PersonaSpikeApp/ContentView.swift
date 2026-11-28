@@ -41,6 +41,8 @@ struct ContentView: View {
     @State private var trainSourcePersonaID: String?
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var photoURLs: [URL] = []
+    // Build 11: the prepared diagnostics archive (zip) for sharing.
+    @State private var diagnosticsArchiveURL: URL?
 
     private var modelsReady: Bool {
         tier.requiredFiles.allSatisfy { AppFiles.isDownloaded($0) }
@@ -223,6 +225,7 @@ struct ContentView: View {
             }
             if let error = orchestrator.lastError {
                 Text(error).font(.footnote).foregroundStyle(.red)
+                diagnosticsShareControl
             }
             if let bgSubmitError {
                 Text(bgSubmitError).font(.footnote).foregroundStyle(.orange)
@@ -449,10 +452,32 @@ struct ContentView: View {
     }
 
     private var logSection: some View {
-        HStack {
-            Button("View run log") { showLog = true }.buttonStyle(.bordered)
-            ShareLink(item: AppFiles.runLogURL) { Text("Share run log") }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button("View run log") { showLog = true }.buttonStyle(.bordered)
+                ShareLink(item: AppFiles.runLogURL) { Text("Share run log") }
+                    .buttonStyle(.bordered)
+            }
+            diagnosticsShareControl
+        }
+    }
+
+    /// Build 11 (Codex review §3K / Claude §3.1): one tap prepares a
+    /// zip with the run log (+ its rotated .old), this run's
+    /// diagnostic file, the persona's run.json + diagnostics.txt and
+    /// the bundled ggml collision report — then offers it to share.
+    private var diagnosticsShareControl: some View {
+        Group {
+            if let url = diagnosticsArchiveURL {
+                ShareLink(item: url) { Text("Share diagnostics") }
+                    .buttonStyle(.bordered)
+            } else {
+                Button("Prepare diagnostics archive") {
+                    diagnosticsArchiveURL = DiagnosticsArchive.build(
+                        personaID: orchestrator.resumable?.personaID)
+                }
                 .buttonStyle(.bordered)
+            }
         }
     }
 
@@ -473,5 +498,48 @@ struct ContentView: View {
     private static func image(fromRGB data: Data, width: Int, height: Int) -> UIImage? {
         guard let png = Orchestrator.pngData(rgb: data, width: width, height: height) else { return nil }
         return UIImage(data: png)
+    }
+}
+
+/// Build 11: stages the diagnostics bundle and zips it with the
+/// system's upload coordination (no zip library needed). The zip is
+/// copied out of the coordination block — the coordinated original
+/// is deleted when the block returns.
+enum DiagnosticsArchive {
+    static func build(personaID: String?) -> URL? {
+        let fm = FileManager.default
+        let staging = fm.temporaryDirectory
+            .appendingPathComponent("personaspike-diagnostics-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        func copyIfExists(_ url: URL, as name: String? = nil) {
+            guard fm.fileExists(atPath: url.path) else { return }
+            try? fm.copyItem(at: url, to: staging.appendingPathComponent(name ?? url.lastPathComponent))
+        }
+        RunLog.shared.syncDiagnostic()
+        copyIfExists(AppFiles.runLogURL)
+        copyIfExists(AppFiles.runLogURL.appendingPathExtension("old"), as: "run-log.txt.old")
+        if let diag = RunLog.shared.currentDiagnosticURL {
+            copyIfExists(diag)
+        }
+        if let personaID {
+            let dir = AppFiles.personaDir(personaID)
+            copyIfExists(dir.appendingPathComponent("run.json"))
+            copyIfExists(dir.appendingPathComponent("diagnostics.txt"))
+        }
+        if let report = AppFiles.collisionReportURL {
+            copyIfExists(report)
+        }
+        let destination = fm.temporaryDirectory.appendingPathComponent("PersonaSpike-Diagnostics.zip")
+        try? fm.removeItem(at: destination)
+        var coordError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: staging, options: .forUploading, error: &coordError) { zipURL in
+            try? fm.copyItem(at: zipURL, to: destination)
+        }
+        try? fm.removeItem(at: staging)
+        return fm.fileExists(atPath: destination.path) ? destination : nil
     }
 }

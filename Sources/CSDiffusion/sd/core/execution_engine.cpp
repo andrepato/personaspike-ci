@@ -222,7 +222,24 @@ namespace sd {
             return {};
         }
 
-        return sd::make_sd_tensor_from_ggml<float>(tensor);
+        auto out = sd::make_sd_tensor_from_ggml<float>(tensor);
+        // Build 11: readback summary — proves the output tensor had
+        // a buffer, a shape and finite values at the exact point the
+        // result leaves the engine (Codex review §3F).
+        if (!out.empty()) {
+            LOG_INFO("ENC readback desc=%s label=%s name=%s op=%s shape=%s nelem=%lld first=%g last=%g buffer=%p data=%p",
+                     task_.description.c_str(), label,
+                     tensor->name[0] != '\0' ? tensor->name : "<unnamed>",
+                     ggml_op_name(tensor->op),
+                     sd::tensor_shape_to_string(out.shape()).c_str(),
+                     (long long)out.numel(), (double)out.values().front(), (double)out.values().back(),
+                     (void*)buf, tensor->data);
+        } else {
+            LOG_ERROR("ENC readback desc=%s label=%s name=%s: tensor present but converted output EMPTY",
+                      task_.description.c_str(), label,
+                      tensor->name[0] != '\0' ? tensor->name : "<unnamed>");
+        }
+        return out;
     }
 
     void GraphExecution::copy_data_to_backend_tensor(ggml_cgraph* gf) {
@@ -238,17 +255,38 @@ namespace sd {
             graph_tensor_set.insert(ggml_graph_node(gf, i));
         }
 
+        // Build 11 (Codex review §3F): this loop previously skipped
+        // not-in-graph and null entries SILENTLY — an input that
+        // never reaches its scheduled graph is indistinguishable
+        // from a compute failure upstream. Every entry is now
+        // accounted: per-input detail for the CLIP task (the encode
+        // under diagnosis), a one-line summary for every task.
+        const bool diag_detail = task_.description == "clip";
+        size_t diag_copied = 0, diag_not_in_graph = 0, diag_no_buffer = 0, diag_null = 0;
+        uint64_t diag_bytes = 0;
         for (auto& kv : task_.inputs) {
             auto tensor = kv.first;
             auto data   = kv.second;
             if (tensor == nullptr || data == nullptr) {
+                diag_null++;
+                if (diag_detail) {
+                    LOG_WARN("ENC input copy desc=%s SKIP null entry (tensor=%p data=%p)",
+                             task_.description.c_str(), (void*)tensor, data);
+                }
                 continue;
             }
             const char* name = ggml_get_name(tensor);
             if (graph_tensor_set.find(tensor) == graph_tensor_set.end()) {
+                diag_not_in_graph++;
+                if (diag_detail) {
+                    LOG_WARN("ENC input copy desc=%s SKIP not-in-graph name='%s' nbytes=%zu type=%s",
+                             task_.description.c_str(), name != nullptr ? name : "",
+                             ggml_nbytes(tensor), ggml_type_name(tensor->type));
+                }
                 continue;
             }
             if (tensor->buffer == nullptr) {
+                diag_no_buffer++;
                 LOG_WARN("%s skip backend tensor copy: tensor buffer not set, name='%s', ne=[%lld,%lld,%lld,%lld], type=%s",
                          task_.description.c_str(),
                          name != nullptr ? name : "",
@@ -262,6 +300,7 @@ namespace sd {
 
             ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
             if (buf == nullptr) {
+                diag_no_buffer++;
                 LOG_WARN("%s graph exec skip tensor copy: name=%s op=%s reason=buffer_not_set data=%p view_src=%p view_src_buffer=%p",
                          task_.description.c_str(),
                          tensor && tensor->name[0] != '\0' ? tensor->name : "<unnamed>",
@@ -272,8 +311,29 @@ namespace sd {
                 continue;
             }
 
-            ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
+            const size_t nbytes = ggml_nbytes(tensor);
+            uint64_t checksum   = 1469598103934665603ULL;  // FNV-1a 64 offset basis
+            if (diag_detail) {
+                const auto* bytes = static_cast<const uint8_t*>(data);
+                const size_t n    = std::min(nbytes, size_t(1) << 20);
+                for (size_t i = 0; i < n; ++i) {
+                    checksum ^= bytes[i];
+                    checksum *= 1099511628211ULL;
+                }
+            }
+            ggml_backend_tensor_set(tensor, data, 0, nbytes);
+            diag_copied++;
+            diag_bytes += nbytes;
+            if (diag_detail) {
+                LOG_INFO("ENC input copy desc=%s name='%s' nbytes=%zu type=%s buffer=%p checksum_fnv1a=%016llx set=called",
+                         task_.description.c_str(), name != nullptr ? name : "",
+                         nbytes, ggml_type_name(tensor->type), (void*)buf,
+                         (unsigned long long)checksum);
+            }
         }
+        LOG_INFO("ENC input copy summary desc=%s inputs=%zu copied=%zu not_in_graph=%zu no_buffer=%zu null=%zu bytes=%llu",
+                 task_.description.c_str(), task_.inputs.size(), diag_copied, diag_not_in_graph,
+                 diag_no_buffer, diag_null, (unsigned long long)diag_bytes);
     }
 
     const GraphExecution::GraphCutPlan& GraphExecution::resolve_graph_cut_plan(ggml_cgraph* gf) {
@@ -533,6 +593,10 @@ namespace sd {
 
     bool GraphExecution::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
         if (!assign_graph_cut_layer_split_backends(graph)) {
+            // Build 11: previously a silent false with no status.
+            last_compute_status_ = GGML_STATUS_FAILED;
+            LOG_ERROR("ENC exec desc=%s phase=assign_backends graph_nodes=%d -> FAILED",
+                      task_.description.c_str(), ggml_graph_n_nodes(graph));
             return false;
         }
         const auto params       = collect_used_param_tensors(graph);
@@ -548,7 +612,20 @@ namespace sd {
             full_measurement = measure(graph);
             if (full_measurement.buffers.empty()) {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                // Build 11: previously a silent false — this is the
+                // "graph measurement returned no buffers" branch of
+                // the allocation hypothesis (Codex review §2.1).
+                LOG_ERROR("ENC exec desc=%s phase=measure measurement buffers EMPTY graph_nodes=%d backend=%s -> ALLOC_FAILED",
+                          task_.description.c_str(), ggml_graph_n_nodes(graph),
+                          ggml_backend_name(session_.backend_));
                 return false;
+            }
+            // Build 11: the measurement itself is evidence — buffer
+            // sizes per backend for the monolithic (non-segmented)
+            // path, logged once per compute.
+            for (const auto& size : full_measurement.buffers) {
+                LOG_INFO("ENC exec desc=%s measure backend=%s bytes=%zu",
+                         task_.description.c_str(), ggml_backend_name(size.backend), size.bytes);
             }
             if (can_segment) {
                 // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
@@ -1004,6 +1081,9 @@ namespace sd {
 
     ComputeResult ExecutionEngine::execute(ExecutionSession& session, const ComputeTask& task) {
         if (session.executing_ || task.graph == nullptr || !start(session)) {
+            // DIAG (Build 11, Claude C3): this early return was silent.
+            LOG_ERROR("DIAG exec desc=%s EARLY RETURN executing_=%d graph_null=%d (start() not reached or failed)",
+                      task.description.c_str(), session.executing_ ? 1 : 0, task.graph == nullptr ? 1 : 0);
             return {};
         }
         session.executing_ = true;
@@ -1025,6 +1105,12 @@ namespace sd {
             result.status = GGML_STATUS_FAILED;
         }
         const bool success = result.status == GGML_STATUS_SUCCESS;
+        if (!success) {
+            // DIAG (Build 11, Claude C3): name the status + memory error on every failed execute.
+            LOG_ERROR("DIAG exec desc=%s result status=%s(%d) device_memory_error='%s'",
+                      task.description.c_str(), ggml_status_to_string(result.status),
+                      static_cast<int>(result.status), result.device_memory_error.c_str());
+        }
         session.cache_.graph_end(success);
         session.cut_cache_.clear();
         if (!success) {

@@ -610,6 +610,17 @@ struct CLIPTextModelRunner : public GGMLRunner {
 
         ggml_build_forward_expand(gf, hidden_states);
 
+        // DIAG (Build 11): one summary line per CLIP graph build.
+        // (Graph node/leaf counts are logged by GGMLRunner::compute;
+        // the ggml_graph_* accessors are not visible in every TU
+        // that includes this header due to the symbol-prefix header.)
+        LOG_INFO("ENC clip graph backend=%s flash_attn_enabled=%d input_ids_shape=%s mask_ne=[%lld,%lld] hidden_shape=%s",
+                 runtime_backend ? ggml_backend_name(runtime_backend) : "null",
+                 flash_attn_enabled ? 1 : 0,
+                 sd::tensor_shape_to_string(input_ids_tensor.shape()).c_str(),
+                 (long long)attention_mask->ne[0], (long long)attention_mask->ne[1],
+                 hidden_states ? sd::tensor_shape_to_string({hidden_states->ne[0], hidden_states->ne[1], hidden_states->ne[2]}).c_str() : "null");
+
         return gf;
     }
 
@@ -626,10 +637,30 @@ struct CLIPTextModelRunner : public GGMLRunner {
             return build_graph(input_ids, num_custom_embeddings, custom_embeddings_data, max_token_idx, return_pooled, clip_skip, inversion);
         };
         auto result = GGMLRunner::compute(get_graph, n_threads, auto_runner_end);
-        if (return_pooled) {
-            return take_or_empty(std::move(result));
+        // DIAG (Build 11): the exact point where an empty CLIP result is born.
+        if (!result.has_value()) {
+            LOG_ERROR("ENC clip compute returned NULLOPT status=%s(%d) device_memory_error='%s' input_ids_nelem=%lld pooled=%d clip_skip=%d",
+                      ggml_status_to_string(last_compute_status()), static_cast<int>(last_compute_status()),
+                      device_memory_error().c_str(), (long long)input_ids.numel(),
+                      return_pooled ? 1 : 0, clip_skip);
         }
-        return restore_trailing_singleton_dims(std::move(result), 3);
+        sd::Tensor<float> out;
+        if (return_pooled) {
+            out = take_or_empty(std::move(result));
+        } else {
+            out = restore_trailing_singleton_dims(std::move(result), 3);
+        }
+        if (out.empty() || out.numel() == 0) {
+            LOG_ERROR("ENC clip compute produced EMPTY tensor status=%s(%d) device_memory_error='%s' pooled=%d clip_skip=%d",
+                      ggml_status_to_string(last_compute_status()), static_cast<int>(last_compute_status()),
+                      device_memory_error().c_str(), return_pooled ? 1 : 0, clip_skip);
+        } else {
+            const float* v = out.data();
+            LOG_INFO("ENC clip compute ok shape=%s nelem=%lld first=%.6f last=%.6f pooled=%d",
+                     sd::tensor_shape_to_string(out.shape()).c_str(), (long long)out.numel(),
+                     v[0], v[out.numel() - 1], return_pooled ? 1 : 0);
+        }
+        return out;
     }
 };
 

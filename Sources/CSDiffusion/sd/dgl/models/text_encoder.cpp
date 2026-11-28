@@ -45,6 +45,30 @@ namespace sd::dgl::models {
         }
         cond_stage_model = std::move(runners.conditioner);
         cond_stage_model->set_flash_attention_enabled(runtime_.flash_attention_for());
+        // DIAG (Build 11, Claude C7): resolved FA for TE + CLIP param type census.
+        {
+            std::map<std::string, ggml_tensor*> params;
+            cond_stage_model->get_param_tensors(params);
+            std::map<int, size_t> by_type;
+            std::string first_buffer = "none";
+            for (const auto& [name, tensor] : params) {
+                if (!tensor)
+                    continue;
+                by_type[static_cast<int>(tensor->type)]++;
+                if (first_buffer == "none" && tensor->buffer)
+                    first_buffer = ggml_backend_buffer_name(tensor->buffer);
+            }
+            std::string type_summary;
+            for (const auto& [type, count] : by_type) {
+                if (!type_summary.empty())
+                    type_summary += " ";
+                type_summary += ggml_type_name(static_cast<ggml_type>(type));
+                type_summary += "=" + std::to_string(count);
+            }
+            LOG_INFO("ENC te build_runners flash_attention_for=%d param_tensors=%zu types=[%s] sample_buffer=%s",
+                     runtime_.flash_attention_for() ? 1 : 0, params.size(),
+                     type_summary.c_str(), first_buffer.c_str());
+        }
         return runtime_.register_runner_params(runtime_.component, cond_stage_model);
     }
 
@@ -68,7 +92,17 @@ namespace sd::dgl::models {
         // Wan attends all UMT5 slots, so padding must contain zero embeddings.
         if (sd_version_is_wan(version()) || sd_version_is_lingbot_video(version()))
             resolved.zero_out_masked = true;
-        return conditioning_cache_->get(*cond_stage_model, n_threads, resolved);
+        auto result = conditioning_cache_->get(*cond_stage_model, n_threads, resolved);
+        // DIAG (Build 11): the DGL-level result of the encode, either way.
+        if (result.empty()) {
+            LOG_ERROR("ENC te get_learned_condition EMPTY clip_skip_resolved=%d raw=%d text_bytes=%zu",
+                      resolved.clip_skip, resolved.raw ? 1 : 0, resolved.text.size());
+        } else {
+            LOG_INFO("ENC te get_learned_condition ok c_crossattn_shape=%s nelem=%lld c_vector_nelem=%lld",
+                     sd::tensor_shape_to_string(result.c_crossattn.shape()).c_str(),
+                     (long long)result.c_crossattn.numel(), (long long)result.c_vector.numel());
+        }
+        return result;
     }
 
     bool TextEncoder::supports_textual_inversion() const {

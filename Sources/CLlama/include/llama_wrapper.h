@@ -78,6 +78,15 @@ typedef struct llama_wrapper_perf {
 /// Route llama.cpp/ggml warnings and errors to `callback` (NULL restores stderr).
 void llama_wrapper_set_log_callback(llama_wrapper_log_callback callback);
 
+/// Build 11 diagnostics (PersonaSpike): this target's ggml build
+/// identity + the ggml_tensor layout it was compiled with (ggml
+/// version/commit, GGML_MAX_NAME, sizeof(struct ggml_tensor), field
+/// offsets). The process links TWO ggml copies — this one
+/// (GGML_MAX_NAME=64) and CSDiffusion's (160) — whose tensor layouts
+/// differ; PersonaSpike logs both diag strings side by side as
+/// dual-ggml evidence (see sdw_ggml_diag on the CSDiffusion side).
+const char * llama_wrapper_ggml_diag(void);
+
 /// Progress callback for model loading: progress in [0, 1].
 /// Invoked from the thread running llama_wrapper_init as tensors load.
 typedef void (*llama_wrapper_load_progress_fn)(float progress, void * user_data);

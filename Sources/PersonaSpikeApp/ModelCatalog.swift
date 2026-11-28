@@ -359,6 +359,18 @@ enum AppFiles {
     }
     static var runLogURL: URL { supportDir.appendingPathComponent("run-log.txt") }
 
+    // Build 11: per-run diagnostic files (RunLog mirrors every line
+    // of a run into one of these, never overwritten) + the bundled
+    // ggml symbol-collision report, for the diagnostics archive.
+    static let diagnosticsDir: URL = {
+        let d = supportDir.appendingPathComponent("Diagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+    static var collisionReportURL: URL? {
+        Bundle.main.url(forResource: "collision-report", withExtension: "txt")
+    }
+
     // Build 9: LoRA training runs (source copies, checkpoints,
     // exports, A/B proof images).
     static let trainRunsDir: URL = {

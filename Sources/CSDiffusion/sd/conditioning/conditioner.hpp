@@ -220,6 +220,63 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
             text_model  = std::make_shared<CLIPTextModelRunner>(backend, tensor_storage_map, "cond_stage_model.transformer.text_model", OPENAI_CLIP_VIT_L_14, false, force_clip_f32, weight_manager);
             text_model2 = std::make_shared<CLIPTextModelRunner>(backend, tensor_storage_map, "cond_stage_model.1.transformer.text_model", OPEN_CLIP_VIT_BIGG_14, false, force_clip_f32, weight_manager);
         }
+        // DIAG (Build 11): CLIP load census (see diag_clip_census below).
+        diag_clip_census(text_model, "cond_stage_model.transformer.text_model", tensor_storage_map);
+        if (text_model2) {
+            diag_clip_census(text_model2, "cond_stage_model.1.transformer.text_model", tensor_storage_map);
+        }
+    }
+
+    // DIAG (Build 11): every param the text-encoder runner claims, checked
+    // against the storage the loader actually produced: name, shape as
+    // loaded, dtype as loaded, expected dtype; MISSING and UNCONSUMED lines
+    // name the tensors that fell out of the load on either side.
+    void diag_clip_census(const std::shared_ptr<CLIPTextModelRunner>& runner,
+                          const std::string& prefix,
+                          const String2TensorStorage& tensor_storage_map) {
+        if (!runner)
+            return;
+        std::map<std::string, ggml_tensor*> claimed;
+        runner->get_param_tensors(claimed, prefix);
+        std::unordered_set<std::string> claimed_names;
+        size_t missing = 0;
+        for (const auto& [name, param] : claimed) {
+            claimed_names.insert(name);
+            auto it = tensor_storage_map.find(name);
+            if (it == tensor_storage_map.end()) {
+                ++missing;
+                LOG_ERROR("ENC CENSUS MISSING name=%s (claimed by runner, absent from storage map)", name.c_str());
+                continue;
+            }
+            const TensorStorage& st = it->second;
+            std::string shape       = "[";
+            const int nd            = param ? ggml_n_dims(param) : 0;
+            for (int d = 0; d < nd; ++d) {
+                if (d)
+                    shape += ",";
+                shape += std::to_string(param->ne[d]);
+            }
+            shape += "]";
+            LOG_INFO("ENC CENSUS name=%s param_shape=%s param_type=%s storage_type=%s expected_type=%s storage_ne=[%lld,%lld,%lld,%lld] storage_dims=%d bytes=%zu",
+                     name.c_str(), shape.c_str(),
+                     param ? ggml_type_name(param->type) : "null",
+                     ggml_type_name(st.type),
+                     st.expected_type == GGML_TYPE_COUNT ? "-" : ggml_type_name(st.expected_type),
+                     (long long)st.ne[0], (long long)st.ne[1], (long long)st.ne[2], (long long)st.ne[3],
+                     st.n_dims, st.nbytes());
+        }
+        size_t under_prefix = 0, unconsumed = 0;
+        for (const auto& [name, st] : tensor_storage_map) {
+            if (name.rfind(prefix, 0) == 0) {
+                ++under_prefix;
+                if (!claimed_names.count(name)) {
+                    ++unconsumed;
+                    LOG_INFO("ENC CENSUS UNCONSUMED name=%s storage_type=%s", name.c_str(), ggml_type_name(st.type));
+                }
+            }
+        }
+        LOG_INFO("ENC CENSUS SUMMARY prefix=%s claimed=%zu storage_under_prefix=%zu missing=%zu unconsumed=%zu",
+                 prefix.c_str(), claimed.size(), under_prefix, missing, unconsumed);
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
@@ -436,8 +493,13 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                 for (const auto& part : prompt_template.expand(curr_text)) {
                     if (part.type == sd::PromptPart::Type::TEXT) {
                         std::vector<int> text_tokens;
-                        if (!tokenizer->encode(part.content, text_tokens))
+                        std::string enc_err;
+                        if (!tokenizer->encode(part.content, text_tokens, nullptr, &enc_err)) {
+                            // DIAG (Build 11, Codex 3 / Claude C5): was silent, error discarded.
+                            LOG_ERROR("ENC tokenize FAILED (inversion text part) error='%s' part_bytes=%zu",
+                                      enc_err.c_str(), part.content.size());
                             return {};
+                        }
                         curr_tokens.insert(curr_tokens.end(), text_tokens.begin(), text_tokens.end());
                     } else if (part.type == sd::PromptPart::Type::EMBEDDING) {
                         const auto& range = inversion->token_ranges.at(part.content);
@@ -445,19 +507,59 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                             curr_tokens.push_back(text_model->model.vocab_size + i);
                     }
                 }
-            } else if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb)) {
-                return {};
+            } else {
+                std::string enc_err;
+                if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb, &enc_err)) {
+                    // DIAG (Build 11, Codex 3 / Claude C5): was silent, error discarded.
+                    LOG_ERROR("ENC tokenize FAILED error='%s' segment_bytes=%zu", enc_err.c_str(), curr_text.size());
+                    return {};
+                }
             }
             tokens.insert(tokens.end(), curr_tokens.begin(), curr_tokens.end());
             weights.insert(weights.end(), curr_tokens.size(), curr_weight);
         }
 
+        const size_t raw_count = tokens.size();
         tokenizer->pad_tokens(tokens, &weights, nullptr, min_length, max_length, allow_overflow_expand);
 
-        // for (int i = 0; i < tokens.size(); i++) {
-        //     std::cout << tokens[i] << ":" << weights[i] << ", ";
-        // }
-        // std::cout << std::endl;
+        // DIAG (Build 11, Codex 3 / Claude C5): tokenisation result summary.
+        {
+            const int vocab = text_model ? text_model->model.vocab_size : 0;
+            int mn = 0, mx = 0, oor = 0;
+            bool first_tok = true;
+            for (int t : tokens) {
+                if (first_tok) {
+                    mn = mx = t;
+                    first_tok = false;
+                } else {
+                    mn = std::min(mn, t);
+                    mx = std::max(mx, t);
+                }
+                if (t < 0 || (vocab > 0 && t >= vocab))
+                    ++oor;
+            }
+            bool weights_finite = true;
+            for (float w : weights) {
+                if (!std::isfinite(w)) {
+                    weights_finite = false;
+                    break;
+                }
+            }
+            std::string head, tail;
+            for (size_t i = 0; i < tokens.size() && i < 8; ++i) {
+                if (i)
+                    head += ",";
+                head += std::to_string(tokens[i]);
+            }
+            for (size_t i = tokens.size() > 8 ? tokens.size() - 8 : 0; i < tokens.size(); ++i) {
+                if (!tail.empty())
+                    tail += ",";
+                tail += std::to_string(tokens[i]);
+            }
+            LOG_INFO("ENC tokenize ok segments=%zu raw_tokens=%zu final_tokens=%zu weights=%zu weights_finite=%d first8=[%s] last8=[%s] min_id=%d max_id=%d vocab=%d out_of_range=%d",
+                     parsed_attention.size(), raw_count, tokens.size(), weights.size(),
+                     weights_finite ? 1 : 0, head.c_str(), tail.c_str(), mn, mx, vocab, oor);
+        }
 
         return {tokens, weights};
     }
@@ -476,6 +578,14 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
 
         size_t chunk_len   = 77;
         size_t chunk_count = tokens.size() / chunk_len;
+        // DIAG (Build 11, Claude C5)
+        LOG_INFO("DIAG cond common tokens=%zu weights=%zu chunk_count=%zu clip_skip=%d zero_out_masked=%d n_token=%lld vocab=%d hidden=%lld custom_embeddings=%d",
+                 tokens.size(), weights.size(), chunk_count, clip_skip, zero_out_masked ? 1 : 0,
+                 (long long)text_model->model.n_token, text_model->model.vocab_size,
+                 (long long)text_model->model.hidden_size, num_custom_embeddings);
+        if (chunk_count == 0) {
+            LOG_ERROR("ENC cond EMPTY: chunk_count=0 (tokens=%zu) -> no CLIP compute attempted", tokens.size());
+        }
         for (int chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++) {
             std::vector<int> chunk_tokens(tokens.begin() + chunk_idx * chunk_len,
                                           tokens.begin() + (chunk_idx + 1) * chunk_len);
@@ -512,8 +622,20 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                false,
                                                                inversion ? &inversion->first : nullptr);
                 if (chunk_hidden_states.empty()) {
+                    // DIAG (Build 11): the empty-condition birth site (text_model 1).
+                    LOG_ERROR("ENC cond EMPTY chunk=%d/%zu model=text_model compute_status=%s(%d) device_memory_error='%s'",
+                              chunk_idx, chunk_count,
+                              ggml_status_to_string(text_model->last_compute_status()),
+                              static_cast<int>(text_model->last_compute_status()),
+                              text_model->device_memory_error().c_str());
                     return {};
                 }
+                LOG_INFO("ENC cond chunk=%d/%zu model=text_model shape=%s nelem=%lld first=%.6f last=%.6f",
+                         chunk_idx, chunk_count,
+                         sd::tensor_shape_to_string(chunk_hidden_states.shape()).c_str(),
+                         (long long)chunk_hidden_states.numel(),
+                         chunk_hidden_states.data()[0],
+                         chunk_hidden_states.data()[chunk_hidden_states.numel() - 1]);
                 if (sd_version_is_sdxl(version)) {
                     auto chunk_hidden_states2 = text_model2->compute(n_threads,
                                                                      input_ids2,
@@ -525,8 +647,17 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                      false,
                                                                      inversion ? &inversion->second : nullptr);
                     if (chunk_hidden_states2.empty()) {
+                        LOG_ERROR("ENC cond EMPTY chunk=%d/%zu model=text_model2 compute_status=%s(%d) device_memory_error='%s'",
+                                  chunk_idx, chunk_count,
+                                  ggml_status_to_string(text_model2->last_compute_status()),
+                                  static_cast<int>(text_model2->last_compute_status()),
+                                  text_model2->device_memory_error().c_str());
                         return {};
                     }
+                    LOG_INFO("ENC cond chunk=%d/%zu model=text_model2 shape=%s nelem=%lld",
+                             chunk_idx, chunk_count,
+                             sd::tensor_shape_to_string(chunk_hidden_states2.shape()).c_str(),
+                             (long long)chunk_hidden_states2.numel());
                     chunk_hidden_states = sd::ops::concat(chunk_hidden_states, chunk_hidden_states2, 0);
 
                     if (chunk_idx == 0) {
@@ -540,8 +671,15 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                       false,
                                                       inversion ? &inversion->second : nullptr);
                         if (pooled.empty()) {
+                            LOG_ERROR("ENC cond EMPTY pooled model=text_model2 compute_status=%s(%d) device_memory_error='%s'",
+                                      ggml_status_to_string(text_model2->last_compute_status()),
+                                      static_cast<int>(text_model2->last_compute_status()),
+                                      text_model2->device_memory_error().c_str());
                             return {};
                         }
+                        LOG_INFO("ENC cond pooled shape=%s nelem=%lld",
+                                 sd::tensor_shape_to_string(pooled.shape()).c_str(),
+                                 (long long)pooled.numel());
                     }
                 }
                 int64_t t1 = ggml_time_ms();
@@ -591,6 +729,12 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         if (!vec.empty()) {
             result.c_vector = std::move(vec);
         }
+        // DIAG (Build 11): the assembled condition, or its emptiness.
+        LOG_INFO("ENC cond assembled c_crossattn=%s c_vector=%s",
+                 result.c_crossattn.empty() ? "EMPTY"
+                                            : (sd::tensor_shape_to_string(result.c_crossattn.shape()) + " nelem=" + std::to_string(result.c_crossattn.numel())).c_str(),
+                 result.c_vector.empty() ? "EMPTY"
+                                         : (sd::tensor_shape_to_string(result.c_vector.shape()) + " nelem=" + std::to_string(result.c_vector.numel())).c_str());
         return result;
     }
 
@@ -599,9 +743,40 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         const auto* inversion = conditioner_params.textual_inversion.get();
         if (inversion)
             conditioner_params.textual_inversion->load(text_model->model.hidden_size, text_model2 ? text_model2->model.hidden_size : 0);
+        // DIAG (Build 11, Claude C5): prompt identity without dumping the text.
+        {
+            const std::string& t = conditioner_params.text;
+            uint64_t fnv = 1469598103934665603ULL;
+            size_t non_ascii = 0;
+            bool utf8_ok = true;
+            for (size_t i = 0; i < t.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(t[i]);
+                fnv = (fnv ^ c) * 1099511628211ULL;
+                if (c >= 0x80) {
+                    ++non_ascii;
+                    // minimal UTF-8 sequence validation
+                    int extra = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : -1;
+                    if (extra < 0 || i + static_cast<size_t>(extra) >= t.size()) {
+                        utf8_ok = false;
+                    } else {
+                        for (int k = 1; k <= extra; ++k) {
+                            if ((static_cast<unsigned char>(t[i + k]) & 0xC0) != 0x80)
+                                utf8_ok = false;
+                        }
+                        i += static_cast<size_t>(extra);
+                    }
+                }
+            }
+            LOG_INFO("DIAG cond enter text_bytes=%zu fnv1a=%016llx utf8_valid=%d non_ascii_bytes=%zu clip_skip=%d zero_out_masked=%d inversion=%d w=%d h=%d",
+                     t.size(), (unsigned long long)fnv, utf8_ok ? 1 : 0, non_ascii,
+                     conditioner_params.clip_skip, conditioner_params.zero_out_masked ? 1 : 0,
+                     inversion ? 1 : 0, conditioner_params.width, conditioner_params.height);
+        }
         auto tokens_and_weights = tokenize(conditioner_params.text, text_model->model.n_token, text_model->model.n_token, true,
                                            inversion ? conditioner_params.prompt_input : nullptr, inversion);
         if (tokens_and_weights.first.empty()) {
+            // DIAG (Build 11): tokenize produced nothing -> empty condition, no CLIP compute.
+            LOG_ERROR("ENC cond EMPTY: tokenize returned no tokens (see ENC tokenize line above)");
             return {};
         }
         std::vector<int>& tokens    = tokens_and_weights.first;

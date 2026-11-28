@@ -84,6 +84,14 @@ void sdw_cancel(void);
 /// Vendored stable-diffusion.cpp version/commit string.
 const char * sdw_version(void);
 
+/// Build 11 diagnostics: this target's ggml build identity + the
+/// ggml_tensor layout it was compiled with (ggml version/commit,
+/// GGML_MAX_NAME, sizeof(struct ggml_tensor), field offsets). The
+/// process links TWO ggml copies (CLlama's and this one) whose
+/// GGML_MAX_NAME differs (64 vs 160), so the layout numbers are
+/// evidence, logged next to CLlama's llama_wrapper_ggml_diag().
+const char * sdw_ggml_diag(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,6 +11,49 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
+
+#if defined(__APPLE__)
+#include <cstdio>
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <os/proc.h>
+#endif
+
+// DIAG (Build 11, Claude C1): the RAM figures the host-capacity gate should
+// have been judged against, sampled at the gate itself. Apple-only; the
+// string is appended to the DIAG hostgate lines.
+static std::string diag_ram_figures() {
+#if defined(__APPLE__)
+    std::string out;
+    vm_size_t page = 0;
+    host_page_size(mach_host_self(), &page);
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS) {
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "sys_free=%llu sys_inactive=%llu sys_speculative=%llu sys_purgeable=%llu sys_compressor=%llu page=%u",
+                      static_cast<unsigned long long>(stats.free_count) * page,
+                      static_cast<unsigned long long>(stats.inactive_count) * page,
+                      static_cast<unsigned long long>(stats.speculative_count) * page,
+                      static_cast<unsigned long long>(stats.purgeable_count) * page,
+                      static_cast<unsigned long long>(stats.compressor_page_count) * page,
+                      static_cast<unsigned int>(page));
+        out += buf;
+    } else {
+        out += "sys_stats=unavailable";
+    }
+    out += " proc_avail=" + std::to_string(static_cast<unsigned long long>(os_proc_available_memory()));
+    task_vm_info_data_t tinfo{};
+    mach_msg_type_number_t tcount = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&tinfo), &tcount) == KERN_SUCCESS) {
+        out += " phys_footprint=" + std::to_string(static_cast<unsigned long long>(tinfo.phys_footprint));
+    }
+    return out;
+#else
+    return std::string("ram_figures=n/a(non-apple)");
+#endif
+}
 #include "model/adapter/lora.hpp"
 
 static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
@@ -1311,7 +1354,9 @@ bool ModelManager::evict_host_weight_block(const std::unordered_set<TensorState*
 bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit) {
     constexpr size_t headroom = 1024ULL * 1024 * 1024;
     size_t available          = 0;
-    auto fits                 = [&] {
+    // DIAG (Build 11, Claude C1): which predicate failed, for the log line.
+    std::string fail_pred;
+    auto fits = [&] {
         const size_t resident  = max_ram_bytes_ ? host_weight_bytes() : 0;
         available              = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
         const int64_t free_ram = sd::backend_fit::available_ram_bytes();
@@ -1319,8 +1364,10 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
             const auto free_bytes = static_cast<uint64_t>(free_ram);
             available             = static_cast<size_t>(std::min<uint64_t>(
                 available, free_bytes > headroom ? free_bytes - headroom : 0));
-            if (free_bytes < headroom)
+            if (free_bytes < headroom) {
+                fail_pred = "free<headroom";
                 return false;
+            }
         }
         if (pending_device_commit > 0) {
             const int64_t free_commit = sd::backend_fit::available_commit_bytes();
@@ -1329,23 +1376,42 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
                 const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
                 if (free_bytes < reserve) {
                     available = 0;
+                    fail_pred = "commit<reserve";
                     return false;
                 }
                 available = std::min(available, static_cast<size_t>(free_bytes - reserve));
             }
         }
-        return pending <= available && (!max_ram_bytes_ || resident <= max_ram_bytes_);
+        if (pending > available) {
+            fail_pred = "pending>available";
+            return false;
+        }
+        if (max_ram_bytes_ && resident > max_ram_bytes_) {
+            fail_pred = "resident>max_ram";
+            return false;
+        }
+        fail_pred = "none";
+        return true;
     };
     host_memory_error_.clear();
-    if (fits())
+    if (fits()) {
+        LOG_INFO("DIAG hostgate result=PASS pending=%zu weight_alloc=%d pending_device_commit=%zu headroom=%zu available=%zu host_weight=%zu max_ram=%zu %s",
+                 pending, weight_allocation ? 1 : 0, pending_device_commit, headroom, available,
+                 host_weight_bytes(), max_ram_bytes_, diag_ram_figures().c_str());
         return true;
+    }
 
+    int evict_rounds = 0;
     if (!weight_allocation || !max_ram_bytes_ || pending <= max_ram_bytes_) {
         std::unordered_set<TensorState*> protected_states(required_states.begin(), required_states.end());
         protect_prefetched_states(protected_states);
         while (evict_host_weight_block(protected_states) || (evict_idle_resource_ && evict_idle_resource_())) {
-            if (fits())
+            ++evict_rounds;
+            if (fits()) {
+                LOG_INFO("DIAG hostgate result=PASS_AFTER_EVICT rounds=%d pending=%zu weight_alloc=%d available=%zu %s",
+                         evict_rounds, pending, weight_allocation ? 1 : 0, available, diag_ram_figures().c_str());
                 return true;
+            }
         }
     }
     const size_t resident = host_weight_bytes();
@@ -1356,6 +1422,9 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
         host_memory_error_ += ", max_ram is " + std::to_string(max_ram_bytes_) + " bytes";
     if (pending_device_commit)
         host_memory_error_ += ", pending device commit is " + std::to_string(pending_device_commit) + " bytes";
+    LOG_ERROR("DIAG hostgate result=FAIL predicate=%s evict_rounds=%d pending=%zu weight_alloc=%d pending_device_commit=%zu headroom=%zu available=%zu resident=%zu max_ram=%zu %s",
+              fail_pred.c_str(), evict_rounds, pending, weight_allocation ? 1 : 0, pending_device_commit,
+              headroom, available, resident, max_ram_bytes_, diag_ram_figures().c_str());
     LOG_ERROR("%s", host_memory_error_.c_str());
     return false;
 }

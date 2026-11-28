@@ -14,6 +14,18 @@
 
 #include "stable-diffusion.h"
 
+#include <cstddef>
+#include <deque>
+
+#include "core/sha256.h"
+#include "ggml.h"
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <os/proc.h>
+#endif
+
 namespace {
 
 // The upstream progress/preview callbacks are process-global, and the
@@ -34,6 +46,47 @@ void wlog(const std::string & line) {
     if (g_log) g_log(line.c_str(), g_user);
 }
 
+// Build 11 (Claude review §3.1): FAILTRAIL — a ring of the last 200
+// engine lines at WARN or above plus every DIAG line, re-emitted as a
+// block when generation fails, and the last ERR line is appended to
+// the user-visible error so the failure names its cause even if the
+// log file is never shared.
+std::mutex g_trail_mutex;
+std::deque<std::string> g_trail;
+std::string g_last_err_line;
+
+void trail_push(const std::string & line, bool is_err) {
+    std::lock_guard<std::mutex> lock(g_trail_mutex);
+    g_trail.push_back(line);
+    while (g_trail.size() > 200) g_trail.pop_front();
+    if (is_err) g_last_err_line = line;
+}
+
+// Build 11 (Claude C8): the memory figures at the wrapper's phase
+// boundaries — per-process headroom (what jetsam enforces), the app's
+// footprint, and the system-wide free+inactive the engine gate reads.
+std::string diag_ram_str() {
+#if defined(__APPLE__)
+    std::string out = "proc_avail=" + std::to_string(static_cast<unsigned long long>(os_proc_available_memory()));
+    task_vm_info_data_t tinfo{};
+    mach_msg_type_number_t tcount = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&tinfo), &tcount) == KERN_SUCCESS) {
+        out += " phys_footprint=" + std::to_string(static_cast<unsigned long long>(tinfo.phys_footprint));
+    }
+    vm_size_t page = 0;
+    host_page_size(mach_host_self(), &page);
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS) {
+        out += " sys_free=" + std::to_string(static_cast<unsigned long long>(stats.free_count) * page);
+        out += " sys_inactive=" + std::to_string(static_cast<unsigned long long>(stats.inactive_count) * page);
+    }
+    return out;
+#else
+    return "ram=n/a(non-apple)";
+#endif
+}
+
 void on_sd_log(sd_log_level_t level, const char * text, void * /*data*/) {
     if (!g_log || !text) return;
     const char * tag = level == SD_LOG_ERROR   ? "ERR"
@@ -43,8 +96,16 @@ void on_sd_log(sd_log_level_t level, const char * text, void * /*data*/) {
                                                : "VRB";
     std::string line(text);
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-    if (line.size() > 300) line.resize(300);
-    wlog(std::string("SD ") + tag + " " + line);
+    // Build 11: error lines are NEVER truncated — the 300-byte cap
+    // could cut exactly the shape/allocation suffix that identifies a
+    // failure (Codex review J). Other levels keep a generous cap so a
+    // pathological engine line cannot flood the run log.
+    if (level != SD_LOG_ERROR && line.size() > 2048) line.resize(2048);
+    const std::string full = std::string("SD ") + tag + " " + line;
+    if (level == SD_LOG_ERROR || level == SD_LOG_WARN || line.find("DIAG") != std::string::npos) {
+        trail_push(full, level == SD_LOG_ERROR);
+    }
+    wlog(full);
 }
 // Build 6: g_ctx is read by sdw_cancel (any thread — Stop button,
 // BG expiration) while the generate thread creates and frees it.
@@ -181,8 +242,14 @@ int sdw_generate(const sdw_params_t * params,
                 return nullptr;
             }
         }
-        if (params->n_threads > 0) sd_opt_set_int(opt, "n_threads", params->n_threads);
-        sd_opt_set_bool(opt, "enable_mmap", true);
+        // Build 11: these two setters were previously unchecked —
+        // log their returned status like every other option.
+        if (params->n_threads > 0) {
+            if (sd_opt_set_int(opt, "n_threads", params->n_threads) != SD_STATUS_OK)
+                wlog("SDW OPT REJECTED n_threads");
+        }
+        if (sd_opt_set_bool(opt, "enable_mmap", true) != SD_STATUS_OK)
+            wlog("SDW OPT REJECTED enable_mmap");
         if (backend && backend[0]) {
             if (sd_opt_set_string(opt, "backend", backend) != SD_STATUS_OK)
                 wlog("SDW OPT REJECTED backend");
@@ -210,12 +277,15 @@ int sdw_generate(const sdw_params_t * params,
             // the first CLIP compute of the run — returned an empty
             // condition and generation failed with "prompt encoding
             // failed" before sampling, while the identical engine
-            // and options encode fine standalone on the host. CLIP
-            // attends over 77 tokens, so flash attention buys it
-            // nothing; leaving the option unset restores the
-            // engine's probed Auto mode for CLIP/VAE (upstream
-            // sd.cpp behaviour) and keeps the forced mode only
-            // where the memory win lives: the UNet.
+            // and options encode fine standalone on the host.
+            //
+            // Build 11 correction (Claude review §2.6): with only
+            // diffusion_flash_attn set, loader_options
+            // (sd/api/generation_program.cpp) resolves the OTHER
+            // modules to "off", NOT probed Auto — so Build 10 took
+            // CLIP flash attention forced-on -> OFF and the encode
+            // still failed. The earlier wording here ("restores the
+            // engine's probed Auto mode for CLIP/VAE") was wrong.
             if (sd_opt_set_bool(opt, "diffusion_flash_attn", true) != SD_STATUS_OK)
                 wlog("SDW OPT REJECTED diffusion_flash_attn");
         }
@@ -230,20 +300,63 @@ int sdw_generate(const sdw_params_t * params,
          " vae_tile=" + std::to_string(params->vae_tile_size) +
          " auto_fit=default(on) mmap=on");
 
+    // Build 11 diagnostics: fingerprint the EXACT byte sequences the
+    // engine will receive, so the run log can prove the wrapper, the
+    // DGL prompt op and the Swift side all saw identical prompts
+    // (Codex review §2 cause 8 / §3B). Hash + byte length only — the
+    // prompt text itself is already logged by the app layer.
+    wlog(std::string("SDW GGML DIAG ") + sdw_ggml_diag());
+    {
+        const std::string pos(params->prompt);
+        const std::string neg(params->negative_prompt ? params->negative_prompt : "");
+        wlog("SDW PROMPT pos_bytes=" + std::to_string(pos.size()) +
+             " pos_sha256=" + sd::diag::sha256_hex(pos) +
+             " neg_bytes=" + std::to_string(neg.size()) +
+             " neg_sha256=" + sd::diag::sha256_hex(neg));
+        wlog(std::string("SDW PARAMS model_null=") + (params->model_path ? "0" : "1") +
+             " vae_null=" + (params->vae_path ? "0" : "1") +
+             " w=" + std::to_string(params->width) + " h=" + std::to_string(params->height) +
+             " steps=" + std::to_string(params->steps) + " seed=" + std::to_string(params->seed) +
+             " cfg=" + std::to_string(params->cfg_scale));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_trail_mutex);
+        g_trail.clear();
+        g_last_err_line.clear();
+    }
+    // DIAG (Build 11, Claude C8): memory at the wrapper's boundaries.
+    wlog("SDW RAM point=before_ctx_create " + diag_ram_str() +
+         " n_threads_param=" + std::to_string(params->n_threads) +
+         " physical_cores=" + std::to_string(sd_get_num_physical_cores()));
+
     sd_ctx_opt_t * ctx_opt = build_ctx_opt(params->backend);
     if (!ctx_opt || !img_opt) {
         set_error(err_buf, err_buf_len, "out of memory creating options");
         goto cleanup;
     }
 
-    if (sd_ctx_create(ctx_opt, &ctx) != SD_STATUS_OK || !ctx) {
-        if (requested_backend.find("metal") != std::string::npos) {
+    {
+        // Build 11: log the returned status separately from the
+        // pointer — "status OK but null ctx" and "status failed" are
+        // different failures and were previously indistinguishable.
+        const sd_status_t create_status = sd_ctx_create(ctx_opt, &ctx);
+        wlog("SDW CTX CREATE status=" + std::to_string(static_cast<int>(create_status)) +
+             " ctx_null=" + (ctx ? "0" : "1"));
+        if (create_status == SD_STATUS_OK && ctx) {
+            wlog(std::string("SDW CTX OK backend=") + (requested_backend.empty() ? "default" : requested_backend));
+            wlog("SDW RAM point=after_ctx_ok " + diag_ram_str());
+        } else if (requested_backend.find("metal") != std::string::npos) {
+            ctx = nullptr;
             // Runtime fallback: log it and retry once on CPU with
             // the same weights/precision options.
             wlog("SDW BACKEND FALLBACK metal->cpu (sd_ctx_create failed)");
             sd_opt_free(ctx_opt);
             ctx_opt = build_ctx_opt("cpu");
-            if (!ctx_opt || sd_ctx_create(ctx_opt, &ctx) != SD_STATUS_OK || !ctx) {
+            const sd_status_t retry_status = ctx_opt ? sd_ctx_create(ctx_opt, &ctx) : SD_STATUS_OUT_OF_MEMORY;
+            wlog("SDW CTX CREATE (cpu fallback) status=" + std::to_string(static_cast<int>(retry_status)) +
+                 " ctx_null=" + (ctx ? "0" : "1"));
+            if (!ctx_opt || retry_status != SD_STATUS_OK || !ctx) {
                 set_error(err_buf, err_buf_len, "sd_ctx_create failed (metal and cpu)");
                 goto cleanup;
             }
@@ -252,8 +365,6 @@ int sdw_generate(const sdw_params_t * params,
             set_error(err_buf, err_buf_len, "sd_ctx_create failed");
             goto cleanup;
         }
-    } else {
-        wlog(std::string("SDW CTX OK backend=") + (requested_backend.empty() ? "default" : requested_backend));
     }
     {
         std::lock_guard<std::mutex> lock(g_ctx_mutex);
@@ -305,14 +416,50 @@ int sdw_generate(const sdw_params_t * params,
              " multiplier=" + std::to_string(params->lora_multiplier));
     }
 
-    if (sd_generate_image(ctx, img_opt, &result) != SD_STATUS_OK || !result) {
-        if (g_cancelled.load()) {
-            if (err_buf && err_buf_len > 0) snprintf(err_buf, static_cast<size_t>(err_buf_len), "cancelled");
-            rc = -18;
-        } else {
-            set_error(err_buf, err_buf_len, "sd_generate_image failed");
+    wlog("DIAG phase=generate.enter");
+    wlog("SDW RAM point=before_generate " + diag_ram_str());
+    {
+        const sd_status_t gen_status = sd_generate_image(ctx, img_opt, &result);
+        wlog("DIAG phase=generate.exit status=" + std::to_string(static_cast<int>(gen_status)) +
+             " result_null=" + (result ? "0" : "1"));
+        if (gen_status != SD_STATUS_OK || !result) {
+            if (g_cancelled.load()) {
+                if (err_buf && err_buf_len > 0) snprintf(err_buf, static_cast<size_t>(err_buf_len), "cancelled");
+                rc = -18;
+            } else {
+                // Build 11: the engine's full last-error text goes
+                // into the persisted run log UNTRUNCATED — this is
+                // the DGL-formatted message ("line 47, column 21:
+                // ...") that the 512-byte err_buf and the old
+                // 300-byte log cap could both cut (Codex review §3B/J).
+                const char * last = sd_get_last_error();
+                wlog(std::string("SDW GENERATE FAILED last_error=") + (last && last[0] ? last : "<none>"));
+                // Build 11 (Claude §3.1): re-emit the FAILTRAIL ring
+                // as a block at the failure point, and append the
+                // last engine ERR line to the user-visible error.
+                {
+                    std::deque<std::string> trail;
+                    std::string last_err;
+                    {
+                        std::lock_guard<std::mutex> lock(g_trail_mutex);
+                        trail = g_trail;
+                        last_err = g_last_err_line;
+                    }
+                    wlog("SDW FAILTRAIL BEGIN lines=" + std::to_string(trail.size()));
+                    for (const auto & entry : trail) wlog(entry);
+                    wlog("SDW FAILTRAIL END");
+                    set_error(err_buf, err_buf_len, "sd_generate_image failed");
+                    if (err_buf && err_buf_len > 0 && !last_err.empty()) {
+                        const size_t used = std::strlen(err_buf);
+                        const std::string suffix = " <- " + last_err;
+                        if (used + 1 < static_cast<size_t>(err_buf_len)) {
+                            std::snprintf(err_buf + used, static_cast<size_t>(err_buf_len) - used, "%s", suffix.c_str());
+                        }
+                    }
+                }
+            }
+            goto cleanup;
         }
-        goto cleanup;
     }
     if (sd_result_get_image_count(result) < 1) {
         set_error(err_buf, err_buf_len, "generation produced no image");
@@ -353,14 +500,42 @@ void sdw_free_image(uint8_t * rgb) { free(rgb); }
 
 void sdw_cancel(void) {
     g_cancelled = true;
-    sd_ctx_t * ctx = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_ctx_mutex);
-        ctx = g_ctx;
-    }
-    if (ctx) sd_cancel_generation(ctx, SD_CANCEL_ALL);
+    // Build 11 (Codex review §4, CRITICAL — the one approved
+    // behavioural fix in this build): the previous code copied g_ctx
+    // under the mutex, RELEASED it, then called sd_cancel_generation
+    // — while cleanup could concurrently null g_ctx and free the
+    // context, leaving cancel with a dangling pointer (use-after-
+    // free). The mutex is now held ACROSS the cancel call, so the
+    // context cannot be freed until the call returns; cleanup's
+    // null-then-free simply waits. sd_cancel_generation only flags
+    // cancellation state inside the context and never calls back
+    // into this wrapper, so holding the lock cannot deadlock.
+    std::lock_guard<std::mutex> lock(g_ctx_mutex);
+    if (g_ctx) sd_cancel_generation(g_ctx, SD_CANCEL_ALL);
 }
 
 const char * sdw_version(void) {
     return "stable-diffusion.cpp master 52491bd (vendored, CPU+Metal backends, embedded metallib, build 7 opts + build 9 loras)";
+}
+
+const char * sdw_ggml_diag(void) {
+    // Build 11: this target's ggml identity + tensor layout, in the
+    // same field order as CLlama's llama_wrapper_ggml_diag() so the
+    // two lines diff cleanly in the run log.
+    static char buf[512];
+    snprintf(buf, sizeof(buf),
+             "target=CSDiffusion ggml_version=%s ggml_commit=%s GGML_MAX_NAME=%d "
+             "sizeof(ggml_tensor)=%zu offsetof(name)=%zu offsetof(op)=%zu "
+             "offsetof(src)=%zu offsetof(buffer)=%zu offsetof(data)=%zu "
+             "offsetof(ne)=%zu offsetof(nb)=%zu",
+             ggml_version(), ggml_commit(), GGML_MAX_NAME,
+             sizeof(struct ggml_tensor),
+             offsetof(struct ggml_tensor, name),
+             offsetof(struct ggml_tensor, op),
+             offsetof(struct ggml_tensor, src),
+             offsetof(struct ggml_tensor, buffer),
+             offsetof(struct ggml_tensor, data),
+             offsetof(struct ggml_tensor, ne),
+             offsetof(struct ggml_tensor, nb));
+    return buf;
 }

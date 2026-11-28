@@ -12,6 +12,7 @@
 #include "mtmd-helper.h"
 
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -94,6 +95,27 @@ void llama_wrapper_set_log_callback(llama_wrapper_log_callback callback) {
     llama_log_set(callback ? llama_wrapper_log_trampoline : NULL, NULL);
     // mtmd/clip log separately (NULL restores their stderr default).
     mtmd_helper_log_set(callback ? llama_wrapper_log_trampoline : NULL, NULL);
+}
+
+const char * llama_wrapper_ggml_diag(void) {
+    // Build 11: same field order as CSDiffusion's sdw_ggml_diag() so
+    // the two run-log lines diff cleanly.
+    static char buf[512];
+    snprintf(buf, sizeof(buf),
+             "target=CLlama ggml_version=%s ggml_commit=%s GGML_MAX_NAME=%d "
+             "sizeof(ggml_tensor)=%zu offsetof(name)=%zu offsetof(op)=%zu "
+             "offsetof(src)=%zu offsetof(buffer)=%zu offsetof(data)=%zu "
+             "offsetof(ne)=%zu offsetof(nb)=%zu",
+             ggml_version(), ggml_commit(), GGML_MAX_NAME,
+             sizeof(struct ggml_tensor),
+             offsetof(struct ggml_tensor, name),
+             offsetof(struct ggml_tensor, op),
+             offsetof(struct ggml_tensor, src),
+             offsetof(struct ggml_tensor, buffer),
+             offsetof(struct ggml_tensor, data),
+             offsetof(struct ggml_tensor, ne),
+             offsetof(struct ggml_tensor, nb));
+    return buf;
 }
 
 // --- Load progress (P0-8: real progress bar) --------------------------------

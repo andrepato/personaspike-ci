@@ -266,14 +266,36 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
                                                      bool auto_runner_end,
                                                      bool no_return,
                                                      const std::function<bool()>& read_outputs) {
+    // Build 11 (PersonaSpike diagnostics; Codex review §3E): every
+    // nullopt return in this function previously collapsed into the
+    // same silent empty result — at least five distinct failures
+    // (session start, graph build, allocation, execution, readback)
+    // were indistinguishable upstream. A phase tag is advanced before
+    // each step and EVERY failure return now logs phase + status +
+    // backend + graph counts + the device memory error. Success
+    // paths log nothing here (the CLIP/conditioner layer logs its
+    // own success summary), so sampling-heavy runners stay quiet.
+    const char* phase       = "reentrancy_check";
+    int diag_graph_nodes    = -1;
+    int diag_graph_leafs    = -1;
+    auto diag_fail = [&]() {
+        LOG_ERROR("ENC runner '%s' compute FAILED phase=%s status=%s(%d) backend=%s graph_nodes=%d graph_leafs=%d device_memory_error='%s'",
+                  get_desc().c_str(), phase,
+                  ggml_status_to_string(last_compute_status_), static_cast<int>(last_compute_status_),
+                  runtime_backend != nullptr ? ggml_backend_name(runtime_backend) : "<null>",
+                  diag_graph_nodes, diag_graph_leafs, device_memory_error_.c_str());
+    };
     last_compute_status_ = GGML_STATUS_FAILED;
     clear_device_memory_error();
     if (graph_active_) {
         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
+        diag_fail();
         return std::nullopt;
     }
+    phase = "runner_start";
     if (!runner_start()) {
         runner_end();
+        diag_fail();
         return std::nullopt;
     }
     struct RunnerEndGuard {
@@ -300,10 +322,15 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
     } graph_guard{*this, success};
 
     try {
+        phase                = "graph_build";
         ggml_cgraph* graph = nullptr;
         if (!prepare_compute_graph(get_graph, &graph)) {
+            diag_fail();
             return std::nullopt;
         }
+        diag_graph_nodes = ggml_graph_n_nodes(graph);
+        diag_graph_leafs = -1;  // ggml_graph_n_leafs is not visible in this TU (prefix header)
+        phase            = "engine_execute";
         params_tensor_set_dirty_ = true;
         rebuild_params_tensor_set();
         sd::ComputeTask task;
@@ -321,6 +348,16 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         device_memory_error_ = std::move(result.device_memory_error);
         success              = result.status == GGML_STATUS_SUCCESS;
         if (success) {
+            // Build 11: a SUCCESS status with an empty output tensor
+            // is its own failure class (readback produced nothing) —
+            // name it instead of letting it masquerade as a generic
+            // empty result upstream.
+            if (!no_return && result.output.empty()) {
+                phase = "output_readback";
+                LOG_ERROR("ENC runner '%s' compute: execution SUCCESS but output tensor EMPTY (shape=%s nelem=%lld)",
+                          get_desc().c_str(), sd::tensor_shape_to_string(result.output.shape()).c_str(),
+                          (long long)result.output.numel());
+            }
             return std::move(result.output);
         }
     } catch (const std::bad_alloc&) {
@@ -329,6 +366,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
     } catch (const std::exception& error) {
         LOG_ERROR("%s graph submission failed: %s", get_desc().c_str(), error.what());
     }
+    diag_fail();
     return std::nullopt;
 }
 

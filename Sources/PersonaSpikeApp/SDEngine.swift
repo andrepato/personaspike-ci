@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import CSDiffusion
 
@@ -72,6 +73,15 @@ final class SDEngine: @unchecked Sendable {
 
     var engineVersion: String { String(cString: sdw_version()) }
 
+    /// Build 11: the CSDiffusion target's ggml build fingerprint
+    /// (version, GGML_MAX_NAME, ggml_tensor layout) for the
+    /// dual-ggml collision evidence — compare with LlamaEngine's.
+    static func ggmlDiag() -> String { String(cString: sdw_ggml_diag()) }
+
+    private static func sha256Hex(_ s: String) -> String {
+        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Blocking — call from a background queue (not main).
     func generate(_ request: SDRequest,
                   onProgress: @escaping @Sendable (Int, Int) -> Void,
@@ -82,6 +92,11 @@ final class SDEngine: @unchecked Sendable {
             box.onPreview = onPreview
             box.onLogLine = onLogLine
             defer { box.onProgress = nil; box.onPreview = nil; box.onLogLine = nil }
+
+            // Build 11 DIAG: the Swift side of the wrapper boundary —
+            // prompt identity + every numeric parameter, so the log
+            // proves what crossed into C++ (Claude C8 / Codex §3B).
+            onLogLine("DIAG sdengine.enter pos_bytes=\(request.prompt.utf8.count) pos_sha256=\(Self.sha256Hex(request.prompt)) neg_bytes=\(request.negativePrompt.utf8.count) neg_sha256=\(Self.sha256Hex(request.negativePrompt)) w=\(request.width) h=\(request.height) steps=\(request.steps) seed=\(request.seed) cfg=\(request.cfgScale) backend=\(request.backend) flash_attn=\(request.flashAttn)")
 
             var outRGB: UnsafeMutablePointer<UInt8>?
             var outW: Int32 = 0
@@ -120,6 +135,10 @@ final class SDEngine: @unchecked Sendable {
                     }
                 }
             }
+            // Build 11 DIAG: exit side of the boundary — full error
+            // buffer contents included (the wrapper appends the last
+            // engine ERR line there; see sd_wrapper.cpp FAILTRAIL).
+            onLogLine("DIAG sdengine.exit rc=\(rc) out=\(outW)x\(outH) error=\"\(String(cString: errBuf))\"")
             guard rc == 0, let outRGB else {
                 let message = String(cString: errBuf)
                 return .failure(NSError(domain: "SDEngine", code: Int(rc),

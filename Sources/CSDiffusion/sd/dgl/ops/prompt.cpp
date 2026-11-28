@@ -5,6 +5,8 @@
 #include <set>
 #include "conditioning/conditioner.hpp"
 #include "core/file_access.h"
+#include "core/sha256.h"
+#include "core/util.h"
 #include "core/image_tensor.h"
 #include "dgl/models/text_encoder.h"
 #include "dgl/ops/image.h"
@@ -103,10 +105,27 @@ namespace sd::dgl::ops {
             params.ref_images = &images;
         if (!presentations.empty())
             params.minimax_h3_references = &presentations;
+        // DIAG (Build 11): which encode path runs, and the prompt's identity.
+        LOG_INFO("ENC prompt op enter path=%s text_bytes=%zu text_sha256=%s w=%d h=%d clip_skip=%d system=%d media=%d",
+                 params.raw ? "raw" : "parsed", options.text.size(),
+                 sd::diag::sha256_hex(options.text).c_str(),
+                 options.width, options.height, options.clip_skip,
+                 options.system ? 1 : 0, options.media ? (int)options.media->size() : 0);
         if (params.raw) {
             auto condition = model.get_learned_condition(params);
-            if (condition.empty())
-                throw std::runtime_error("prompt encoding failed");
+            if (condition.empty()) {
+                // DIAG (Build 11, Claude C6)
+                LOG_ERROR("ENC prompt op EMPTY condition path=raw c_crossattn_nelem=%lld c_vector_nelem=%lld text_sha256=%s",
+                          (long long)condition.c_crossattn.numel(), (long long)condition.c_vector.numel(),
+                          sd::diag::sha256_hex(options.text).c_str());
+                throw std::runtime_error("prompt encoding failed (cond empty; see DIAG C4/C5)");
+            }
+            LOG_INFO("ENC prompt op ok path=raw c_crossattn_shape=%s nelem=%lld first=%.6f last=%.6f c_vector_nelem=%lld",
+                     sd::tensor_shape_to_string(condition.c_crossattn.shape()).c_str(),
+                     (long long)condition.c_crossattn.numel(),
+                     condition.c_crossattn.numel() ? condition.c_crossattn.data()[0] : 0.0f,
+                     condition.c_crossattn.numel() ? condition.c_crossattn.data()[condition.c_crossattn.numel() - 1] : 0.0f,
+                     (long long)condition.c_vector.numel());
             return condition;
         }
         auto prompt = sd::parse_prompt_input(params.text, true);
@@ -148,9 +167,27 @@ namespace sd::dgl::ops {
             params.prompt_input = &prompt;
         if (!params.prompt_input)
             params.text = sd::prompt_input_text(prompt);
+        // DIAG (Build 11): the parsed path's reconstructed text identity.
+        {
+            const std::string recon = sd::prompt_input_text(prompt);
+            LOG_INFO("ENC prompt op parsed parts=%zu reconstructed_bytes=%zu reconstructed_sha256=%s prompt_input_set=%d textual_inversion=%d",
+                     prompt.size(), recon.size(), sd::diag::sha256_hex(recon).c_str(),
+                     params.prompt_input ? 1 : 0, params.textual_inversion ? 1 : 0);
+        }
         auto condition = model.get_learned_condition(params);
-        if (condition.empty())
-            throw std::runtime_error("prompt encoding failed");
+        if (condition.empty()) {
+            // DIAG (Build 11, Claude C6)
+            LOG_ERROR("ENC prompt op EMPTY condition path=parsed c_crossattn_nelem=%lld c_vector_nelem=%lld text_sha256=%s",
+                      (long long)condition.c_crossattn.numel(), (long long)condition.c_vector.numel(),
+                      sd::diag::sha256_hex(options.text).c_str());
+            throw std::runtime_error("prompt encoding failed (cond empty; see DIAG C4/C5)");
+        }
+        LOG_INFO("ENC prompt op ok path=parsed c_crossattn_shape=%s nelem=%lld first=%.6f last=%.6f c_vector_nelem=%lld",
+                 sd::tensor_shape_to_string(condition.c_crossattn.shape()).c_str(),
+                 (long long)condition.c_crossattn.numel(),
+                 condition.c_crossattn.numel() ? condition.c_crossattn.data()[0] : 0.0f,
+                 condition.c_crossattn.numel() ? condition.c_crossattn.data()[condition.c_crossattn.numel() - 1] : 0.0f,
+                 (long long)condition.c_vector.numel());
         return condition;
     }
 }

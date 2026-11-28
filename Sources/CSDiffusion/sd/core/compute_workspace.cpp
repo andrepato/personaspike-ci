@@ -30,9 +30,18 @@ namespace sd {
         // Round up ggml's 30 split inputs and two tensor copies per graph node.
         const auto per_node    = 64 * ggml_tensor_overhead();
         const auto graph_bytes = ggml_graph_overhead_custom(graph_size, false);
-        if (graph_size > (std::numeric_limits<size_t>::max() - graph_bytes) / per_node ||
-            (ensure_host_memory && !ensure_host_memory(graph_size * per_node + graph_bytes)))
+        if (graph_size > (std::numeric_limits<size_t>::max() - graph_bytes) / per_node) {
+            // DIAG (Build 11, Claude C2)
+            LOG_ERROR("DIAG scheduler=null reason=size_overflow graph_size=%zu per_node=%zu graph_bytes=%zu",
+                      graph_size, per_node, graph_bytes);
             return nullptr;
+        }
+        if (ensure_host_memory && !ensure_host_memory(graph_size * per_node + graph_bytes)) {
+            // DIAG (Build 11, Claude C2): the host-capacity gate refused (see DIAG hostgate).
+            LOG_ERROR("DIAG scheduler=null reason=host_memory_gate graph_size=%zu per_node=%zu requested=%zu",
+                      graph_size, per_node, graph_size * per_node + graph_bytes);
+            return nullptr;
+        }
         std::vector<ggml_backend_t> backends{backend_};
         backends.insert(backends.end(), extra_backends_.begin(), extra_backends_.end());
         if (!sd_backend_is_cpu(backend_)) {
@@ -189,6 +198,8 @@ namespace sd {
         const size_t graph_size = tensors.size() + 8;
         auto context            = ggml_init({tensors.size() * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true});
         if (context == nullptr) {
+            // DIAG (Build 11, Claude C2): was silent.
+            LOG_ERROR("DIAG measure FAILED ggml_init returned null tensors=%zu", tensors.size());
             return {};
         }
         std::unordered_map<const ggml_tensor*, ggml_tensor*> copies;
@@ -250,7 +261,15 @@ namespace sd {
             for (size_t i = 0; i < extra_backends_.size(); ++i) {
                 result.buffers.push_back({extra_backends_[i], sizes[i + 1]});
             }
+            // DIAG (Build 11, Claude C2): per-backend measurement sizes.
+            for (const auto& measured : result.buffers) {
+                LOG_INFO("DIAG measure buffer backend=%s bytes=%zu",
+                         measured.backend ? ggml_backend_name(measured.backend) : "null", measured.bytes);
+            }
             ggml_backend_sched_free(scheduler);
+        } else {
+            // DIAG (Build 11, Claude C2): measure() returns no buffers -> ALLOC_FAILED upstream.
+            LOG_ERROR("DIAG measure FAILED scheduler=null graph_size=%zu tensors=%zu -> no buffers", graph_size, tensors.size());
         }
         for (const auto& entry : external_buffers) {
             ggml_backend_buffer_free(entry.second);

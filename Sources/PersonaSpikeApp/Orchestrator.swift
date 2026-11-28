@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(UIKit)
 import UIKit
@@ -204,8 +205,20 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
                                                 quantizeUNet: policy.quantizeUNet)
         let imageAvail = LoadPreflight.avail()
         RunLog.shared.log("IMAGE PREFLIGHT \(imageModel.fileName) need=\(LoadPreflight.fmt(imageNeed)) avail=\(LoadPreflight.fmt(imageAvail))")
-        RunLog.shared.log("IMAGE CONFIG tier=\(tier.rawValue) backend=\(policy.backend) wtype=\(policy.wtype ?? "keep") rules=\(policy.tensorTypeRules ?? "none") diffusion_flash_attn=\(policy.flashAttn ? "on" : "off") clip_vae_flash_attn=auto vae_tile=\(policy.vaeTileSize)px")
+        // Build 11 correction (Claude review §2.6): with only
+        // diffusion_flash_attn set, the engine resolves CLIP/VAE
+        // flash attention to OFF, not probed Auto — Builds 8–10
+        // logged "auto" here, which was wrong.
+        RunLog.shared.log("IMAGE CONFIG tier=\(tier.rawValue) backend=\(policy.backend) wtype=\(policy.wtype ?? "keep") rules=\(policy.tensorTypeRules ?? "none") diffusion_flash_attn=\(policy.flashAttn ? "on" : "off") clip_vae_flash_attn=off vae_tile=\(policy.vaeTileSize)px")
+        // Build 11 DIAG: dual-ggml fingerprints from BOTH targets,
+        // the residency env var the LLM stage may have set (Codex
+        // review), and whether this process ever loaded the LLM
+        // (Claude C9 — decides the carried-state hypothesis).
+        RunLog.shared.log("DIAG ggml csdiffusion: \(SDEngine.ggmlDiag())")
+        RunLog.shared.log("DIAG ggml cllama: \(LlamaEngine.ggmlDiag())")
+        RunLog.shared.log("DIAG env GGML_METAL_NO_RESIDENCY=\(ProcessInfo.processInfo.environment["GGML_METAL_NO_RESIDENCY"] ?? "unset") llm_loads_this_process=\(LlamaEngine.loadsSinceLaunch)")
         RunLog.shared.mem("image-stage-start (LLM unloaded)")
+        RunLog.shared.syncDiagnostic()
         guard imageNeed <= imageAvail else {
             RunLog.shared.log("IMAGE PREFLIGHT REFUSED need=\(LoadPreflight.fmt(imageNeed)) avail=\(LoadPreflight.fmt(imageAvail))")
             lastRefusal = "Not enough memory headroom for the image model on this device (need \(LoadPreflight.fmt(imageNeed)), available \(LoadPreflight.fmt(imageAvail))). The persona plan was saved — see the run log."
@@ -225,6 +238,12 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
                      fraction: Double(index) / Double(plan.images.count),
                      detail: "Step 0/\(cp.totalSteps)")
             RunLog.shared.log("IMAGE START: \(image.kind) \(width)×\(height) steps=\(cp.totalSteps) seed=\(cp.seed) prompt=\"\(image.prompt)\"")
+            // Build 11 DIAG: the app-side prompt fingerprint — the
+            // same hashes are logged by the wrapper (SDW PROMPT) and
+            // the DGL prompt op (ENC prompt op), so any layer that
+            // alters the bytes is identifiable.
+            RunLog.shared.log("DIAG prompt kind=\(image.kind) pos_bytes=\(image.prompt.utf8.count) pos_scalars=\(image.prompt.unicodeScalars.count) pos_sha256=\(Self.sha256Hex(image.prompt)) pos_has_nul=\(image.prompt.unicodeScalars.contains(where: { $0.value == 0 })) neg_bytes=\(plan.negativePrompt.utf8.count) neg_sha256=\(Self.sha256Hex(plan.negativePrompt))")
+            RunLog.shared.syncDiagnostic()
 
             var request = SDRequest(modelPath: AppFiles.modelURL(imageModel).path,
                                     vaePath: vaePath,
@@ -290,6 +309,7 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
                     RunLog.shared.sampleMemory()
                 }
             })
+            RunLog.shared.syncDiagnostic()
             RunLog.shared.mem("image-after \(imageKind)")
 
             switch result {
@@ -318,6 +338,18 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
                     cp.status = "failed"
                     checkpoint = cp
                     saveCheckpoint()
+                    // Build 11 (Claude §3.1): a per-persona failure
+                    // bundle that survives even if the run log is
+                    // never shared — error text + the log tail.
+                    let diagText = "PersonaSpike diagnostics — persona \(cp.personaID), image \(image.kind)\n"
+                        + "error: \(error.localizedDescription)\n"
+                        + "diagnostic file: \(RunLog.shared.currentDiagnosticURL?.lastPathComponent ?? "none")\n\n"
+                        + "--- last log lines ---\n"
+                        + RunLog.shared.recentLines().joined(separator: "\n")
+                        + "\n"
+                    try? diagText.write(to: AppFiles.personaDir(cp.personaID).appendingPathComponent("diagnostics.txt"),
+                                        atomically: true, encoding: .utf8)
+                    RunLog.shared.log("DIAG diagnostics.txt written for persona \(cp.personaID)")
                     fail("Image \(image.kind) failed: \(error.localizedDescription)")
                 }
                 finishRunUI()
@@ -633,6 +665,12 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - Image encoding
+
+    /// Build 11: SHA-256 hex of a string's UTF-8 bytes (prompt
+    /// fingerprints that must match across the app/wrapper/engine).
+    static func sha256Hex(_ s: String) -> String {
+        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     static func pngData(rgb: Data, width: Int, height: Int) -> Data? {
         #if canImport(UIKit)

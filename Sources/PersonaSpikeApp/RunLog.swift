@@ -27,11 +27,39 @@ final class RunLog: @unchecked Sendable {
     private var handle: FileHandle?
     private var linesSinceRotationCheck = 0
 
+    // Build 11 (Codex review §3K): a per-run diagnostic file that
+    // mirrors EVERY log line untruncated and is never overwritten —
+    // a new run gets a new file, so a resumed run cannot destroy the
+    // previous run's evidence. Shared via the diagnostics archive.
+    private var diagHandle: FileHandle?
+    private(set) var currentDiagnosticURL: URL?
+    // Build 11: in-memory tail for the per-persona diagnostics.txt.
+    private var recent: [String] = []
+
     private init() {}
 
     func beginRun(_ title: String) {
         lock.withLock { runStart = Date(); peakFootprint = 0 }
+        ioQueue.sync {
+            try? diagHandle?.close()
+            diagHandle = nil
+            let dir = AppFiles.diagnosticsDir
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let stamp = Self.fileStampFormatter.string(from: Date())
+            var url = dir.appendingPathComponent("diagnostic-build11-\(stamp).log")
+            var counter = 2
+            while FileManager.default.fileExists(atPath: url.path) {
+                url = dir.appendingPathComponent("diagnostic-build11-\(stamp)-\(counter).log")
+                counter += 1
+            }
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            currentDiagnosticURL = url
+            diagHandle = try? FileHandle(forWritingTo: url)
+        }
         log("=== RUN START: \(title)")
+        if let url = currentDiagnosticURL {
+            log("diagnostic file: \(url.lastPathComponent)")
+        }
         log("device tier: \(DeviceTier.current().label), available memory: \(os_proc_available_memory()) bytes")
         #if canImport(UIKit)
         log("low power mode: \(ProcessInfo.processInfo.isLowPowerModeEnabled ? "ON — warn user" : "off")")
@@ -42,7 +70,23 @@ final class RunLog: @unchecked Sendable {
     func endRun(_ note: String) {
         sampleMemory()
         log("=== RUN END: \(note) (peak footprint \(AppFiles.formatBytes(peakFootprint)))")
+        syncDiagnostic()
         lock.withLock { runStart = nil }
+    }
+
+    /// Build 11: flush BOTH log files to disk at a phase boundary, so
+    /// a jetsam kill right after the boundary cannot take the phase's
+    /// lines with it.
+    func syncDiagnostic() {
+        ioQueue.sync {
+            try? handle?.synchronize()
+            try? diagHandle?.synchronize()
+        }
+    }
+
+    /// The last ~300 log lines (for the per-persona diagnostics.txt).
+    func recentLines() -> [String] {
+        lock.withLock { recent }
     }
 
     func log(_ message: String) {
@@ -53,6 +97,10 @@ final class RunLog: @unchecked Sendable {
         }
         let stamp = Self.formatter.string(from: now)
         let line = "[\(stamp) \(elapsed)] \(message)\n"
+        lock.withLock {
+            recent.append(message)
+            if recent.count > 300 { recent.removeFirst(recent.count - 300) }
+        }
         guard let data = line.data(using: .utf8) else { return }
         ioQueue.sync {
             do {
@@ -65,6 +113,13 @@ final class RunLog: @unchecked Sendable {
                     try handle?.seekToEnd()
                 }
                 try handle?.write(contentsOf: data)
+                // Build 11: mirror into the per-run diagnostic file.
+                if diagHandle == nil, let url = currentDiagnosticURL,
+                   FileManager.default.fileExists(atPath: url.path) {
+                    diagHandle = try? FileHandle(forWritingTo: url)
+                    try? diagHandle?.seekToEnd()
+                }
+                try? diagHandle?.write(contentsOf: data)
                 linesSinceRotationCheck += 1
                 if linesSinceRotationCheck >= 200 {
                     linesSinceRotationCheck = 0
@@ -82,12 +137,14 @@ final class RunLog: @unchecked Sendable {
         #endif
     }
 
-    /// Keep the log bounded: at ~2 MB, move it aside (one generation)
-    /// and start fresh, so readAll() in the log sheet stays cheap.
+    /// Keep the log bounded: at ~16 MB (Build 11, Claude §3.1 — the
+    /// 2 MB threshold could rotate a single image-stage run's header
+    /// and config lines into .old mid-run), move it aside (one
+    /// generation) and start fresh.
     private func rotateIfNeeded() {
         let url = AppFiles.runLogURL
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int64, size > 2_000_000 else { return }
+              let size = attrs[.size] as? Int64, size > 16_000_000 else { return }
         try? handle?.close()
         handle = nil
         let old = url.appendingPathExtension("old")
@@ -145,6 +202,12 @@ final class RunLog: @unchecked Sendable {
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let fileStampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
         return f
     }()
 }
