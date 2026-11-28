@@ -187,6 +187,16 @@ let csdiffusionTarget: Target = .target(
         "ggml/src/ggml-zendnn", "ggml/src/ggml-blas",
         "ggml/src/ggml-cpu/amx", "ggml/src/ggml-cpu/kleidiai",
         "ggml/src/ggml-cpu/spacemit",
+        // Non-ARM ggml-cpu arch backends: upstream CMake compiles only
+        // the target arch's arch/<arch> sources, but SwiftPM compiles
+        // every .c in the target — and each arch's quants.c emits the
+        // same generic ggml_vec_dot_*/quantize_row_* symbols, so the
+        // macOS SwiftPM link died with 79 duplicate symbols (CI run
+        // #3, 46101138539). The local SwiftBuild link tolerated them
+        // via archive pull semantics. Keep arch/arm only, as upstream.
+        "ggml/src/ggml-cpu/arch/x86", "ggml/src/ggml-cpu/arch/loongarch",
+        "ggml/src/ggml-cpu/arch/powerpc", "ggml/src/ggml-cpu/arch/riscv",
+        "ggml/src/ggml-cpu/arch/s390", "ggml/src/ggml-cpu/arch/wasm",
         "ggml/src/ggml-cpu/CMakeLists.txt", "ggml/src/CMakeLists.txt",
         // Data tables #included by their parent TU, not standalone.
         "thirdparty/utf8proc/utf8proc_data.c",
