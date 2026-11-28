@@ -204,7 +204,7 @@ final class Orchestrator: ObservableObject, @unchecked Sendable {
                                                 quantizeUNet: policy.quantizeUNet)
         let imageAvail = LoadPreflight.avail()
         RunLog.shared.log("IMAGE PREFLIGHT \(imageModel.fileName) need=\(LoadPreflight.fmt(imageNeed)) avail=\(LoadPreflight.fmt(imageAvail))")
-        RunLog.shared.log("IMAGE CONFIG tier=\(tier.rawValue) backend=\(policy.backend) wtype=\(policy.wtype ?? "keep") rules=\(policy.tensorTypeRules ?? "none") flash_attn=\(policy.flashAttn ? "on" : "off") vae_tile=\(policy.vaeTileSize)px")
+        RunLog.shared.log("IMAGE CONFIG tier=\(tier.rawValue) backend=\(policy.backend) wtype=\(policy.wtype ?? "keep") rules=\(policy.tensorTypeRules ?? "none") diffusion_flash_attn=\(policy.flashAttn ? "on" : "off") clip_vae_flash_attn=auto vae_tile=\(policy.vaeTileSize)px")
         RunLog.shared.mem("image-stage-start (LLM unloaded)")
         guard imageNeed <= imageAvail else {
             RunLog.shared.log("IMAGE PREFLIGHT REFUSED need=\(LoadPreflight.fmt(imageNeed)) avail=\(LoadPreflight.fmt(imageAvail))")

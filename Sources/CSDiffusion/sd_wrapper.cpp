@@ -198,12 +198,26 @@ int sdw_generate(const sdw_params_t * params,
         if (params->flash_attn) {
             // diffusion_flash_attn drives the sampler's attention
             // (flash_attn_mode=on for the diffusion module — the
-            // score matrix is never materialised); flash_attn sets
-            // the same mode for the remaining modules.
+            // score matrix is never materialised).
+            //
+            // Build 10: the generic "flash_attn" option is NO LONGER
+            // set. It forced flash_attn_mode=on for EVERY module,
+            // including the CLIP text encoder and the VAE, bypassing
+            // the engine's per-backend probe (ModelRuntime::
+            // flash_attention_for: Auto probes ggml_backend_
+            // supports_op, On trusts it blindly). On device (Build 9,
+            // iPhone 13, compact tier) the positive prompt encode —
+            // the first CLIP compute of the run — returned an empty
+            // condition and generation failed with "prompt encoding
+            // failed" before sampling, while the identical engine
+            // and options encode fine standalone on the host. CLIP
+            // attends over 77 tokens, so flash attention buys it
+            // nothing; leaving the option unset restores the
+            // engine's probed Auto mode for CLIP/VAE (upstream
+            // sd.cpp behaviour) and keeps the forced mode only
+            // where the memory win lives: the UNet.
             if (sd_opt_set_bool(opt, "diffusion_flash_attn", true) != SD_STATUS_OK)
                 wlog("SDW OPT REJECTED diffusion_flash_attn");
-            if (sd_opt_set_bool(opt, "flash_attn", true) != SD_STATUS_OK)
-                wlog("SDW OPT REJECTED flash_attn");
         }
         return opt;
     };
